@@ -10,13 +10,17 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
-#include <pthread/qos.h>
 #include <random>
 #include <sstream>
 #include <string>
-#include <sys/sysctl.h>
 #include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/utsname.h>
+#endif
 #ifdef MOFFT_HAVE_FFTW
 #include <fftw3.h>
 #endif
@@ -129,6 +133,7 @@ static std::pair<double, double> bootstrap_ci(const std::vector<double> &x) {
   return {quantile(bs, .025), quantile(bs, .975)};
 }
 static std::string sysstr(const char *key) {
+#ifdef __APPLE__
   size_t n = 0;
   if (sysctlbyname(key, nullptr, &n, nullptr, 0))
     return "unknown";
@@ -138,13 +143,31 @@ static std::string sysstr(const char *key) {
   if (!s.empty() && s.back() == '\0')
     s.pop_back();
   return s;
+#elif defined(__linux__)
+  struct utsname info{};
+  if (uname(&info) != 0)
+    return "unknown";
+  if (!std::strcmp(key, "hw.model"))
+    return info.machine;
+  if (!std::strcmp(key, "kern.osproductversion"))
+    return info.release;
+  return "unknown";
+#else
+  (void)key;
+  return "unknown";
+#endif
 }
 static long long sysint(const char *key) {
+#ifdef __APPLE__
   int value = -1;
   size_t n = sizeof(value);
   if (sysctlbyname(key, &value, &n, nullptr, 0))
     return -1;
   return value;
+#else
+  (void)key;
+  return -1;
+#endif
 }
 
 template <class T> struct Api;
@@ -675,7 +698,11 @@ static void write_json(const std::string &path,
     << sysstr("hw.model") << "\",\n  \"os\":\""
     << sysstr("kern.osproductversion") << "\",\n  \"compiler\":\""
     << MOFFT_COMPILER_INFO
+#ifdef __APPLE__
     << "\",\n  \"qos\":\"user-interactive\",\n  \"affinity_claimed\":false,\n  "
+#else
+    << "\",\n  \"qos\":\"default\",\n  \"affinity_claimed\":false,\n  "
+#endif
        "\"warmup_target_seconds\":"
     << target_warmup_seconds
     << ",\n  \"warmup_minimum_executions\":"
@@ -829,7 +856,9 @@ int main(int argc, char **argv) {
     return 2;
   }
 #endif
+#ifdef __APPLE__
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   double load[3] = {};
   getloadavg(load, 3);
   if (formal && load[0] > 2.0) {

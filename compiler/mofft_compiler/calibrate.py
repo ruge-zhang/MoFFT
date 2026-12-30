@@ -17,6 +17,10 @@ RESOURCE = {
     "fmla_m_vg2": "sme2-matrix-fma-inferred",
     "fmla_m_vg4": "sme2-matrix-fma-inferred",
     "za_slice": "za-transfer-inferred",
+    "load": "sve-load-inferred",
+    "load2": "sve-load-inferred",
+    "store": "sve-store-inferred",
+    "store2": "sve-store-inferred",
     "streaming_transition": "streaming-mode-control-inferred",
 }
 
@@ -28,6 +32,10 @@ PROFILE_NAME = {
     "fmla_m_vg2": "sme2_fmla_vg2",
     "fmla_m_vg4": "sme2_fmla_vg4",
     "za_slice": "za_extract",
+    "load": "sve_load",
+    "load2": "sve_load2",
+    "store": "sve_store",
+    "store2": "sve_store2",
     "streaming_transition": "smstart_stop",
 }
 
@@ -149,7 +157,8 @@ def _layout_model(raw: dict) -> dict | None:
     }
 
 
-def build_profile(raw: dict, raw_bytes: bytes, name: str) -> dict:
+def build_profile(raw: dict, raw_bytes: bytes, name: str, *,
+                  sme1: bool = False) -> dict:
     grouped: dict[tuple[str, str], list[dict]] = {}
     for case in raw["cases"]:
         grouped.setdefault((case["operation"], case["precision"]), []).append(case)
@@ -189,7 +198,7 @@ def build_profile(raw: dict, raw_bytes: bytes, name: str) -> dict:
     result = {
         "schema_version": 3,
         "name": name,
-        "architecture": "arm64+sme+sme2",
+        "architecture": "aarch64-linux+sme" if sme1 else "arm64+sme+sme2",
         "streaming_vector_bits": 512,
         "instructions": instructions,
         "source": (
@@ -209,11 +218,19 @@ def build_profile(raw: dict, raw_bytes: bytes, name: str) -> dict:
             "formal_measurement": bool(raw.get("formal_measurement", False)),
             "load_average": raw.get("load_average"),
             "latency_definition": "ILP=1 reciprocal issue-rate proxy, not architectural latency",
-            "resource_claims": "inferred; no unpublished Apple port number is claimed",
+            "resource_claims": (
+                "inferred; no unpublished microarchitectural port number is claimed"
+                if sme1 else
+                "inferred; no unpublished Apple port number is claimed"
+            ),
             "resource_sharing_inferences": sharing,
             "throughput_unit": "instructions/ns (wall-clock rate; relative cost input)",
             "memory_bandwidth_unit": "bytes/ns (wall-clock rate)",
-            "memory_latency_note": "cache capacities are sysctl-reported when available; tier latency remains an explicit inferred penalty",
+            "memory_latency_note": (
+                "cache capacities are reported by OS interfaces when available; tier latency remains an explicit inferred penalty"
+                if sme1 else
+                "cache capacities are sysctl-reported when available; tier latency remains an explicit inferred penalty"
+            ),
         },
     }
     layout_model = _layout_model(raw)
@@ -229,9 +246,12 @@ def main() -> None:
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--name", default="apple-m5")
+    parser.add_argument("--sme1", action="store_true",
+                        help="emit a Linux AArch64 SME1 profile")
     args = parser.parse_args()
     raw_bytes = args.input.read_bytes()
-    profile = build_profile(json.loads(raw_bytes), raw_bytes, args.name)
+    profile = build_profile(json.loads(raw_bytes), raw_bytes, args.name,
+                            sme1=args.sme1)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(profile, indent=2, sort_keys=True) + "\n")
 

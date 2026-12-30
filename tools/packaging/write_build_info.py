@@ -17,7 +17,7 @@ def safe_profile_name(value: object) -> str:
     # a person's name, machine identifier, or local path. Retain only common
     # generic Apple target labels; report every other profile as custom.
     if re.fullmatch(
-            r"apple-(?:m[0-9]+(?:-(?:bootstrap|local|measured))?|native-local|sme2)",
+            r"apple-(?:m[0-9]+(?:-(?:bootstrap|local|measured))?|native-local|sme2)|linux-sme1-512-bootstrap",
             value):
         return value
     return "custom"
@@ -27,7 +27,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--sdk", choices=("macos", "ios"), required=True)
+    parser.add_argument("--sdk", choices=("macos", "ios", "linux"), required=True)
     parser.add_argument("--minimum-os")
     parser.add_argument("--build-id")
     parser.add_argument("--plan-wisdom", type=Path)
@@ -49,16 +49,21 @@ def main() -> None:
     minimum_os = args.minimum_os or "unspecified"
     if minimum_os != "unspecified" and not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", minimum_os):
         minimum_os = "unspecified"
-    sdk_name = "iphoneos" if args.sdk == "ios" else "macosx"
-    sdk_result = subprocess.run(
-        ["xcrun", "--sdk", sdk_name, "--show-sdk-version"],
-        capture_output=True, text=True, check=False, timeout=10)
-    sdk_version = sdk_result.stdout.strip() if sdk_result.returncode == 0 else "unknown"
-    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", sdk_version):
-        sdk_version = "unknown"
+    if args.sdk == "linux":
+        sdk_version = "not-applicable"
+        target_label = "linux-aarch64-sme1"
+    else:
+        target_label = "apple-arm64-sme2"
+        sdk_name = "iphoneos" if args.sdk == "ios" else "macosx"
+        sdk_result = subprocess.run(
+            ["xcrun", "--sdk", sdk_name, "--show-sdk-version"],
+            capture_output=True, text=True, check=False, timeout=10)
+        sdk_version = sdk_result.stdout.strip() if sdk_result.returncode == 0 else "unknown"
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", sdk_version):
+            sdk_version = "unknown"
     metadata = {
         "schema_version": 1,
-        "target": "apple-arm64-sme2",
+        "target": target_label,
         "platform": {
             "name": args.sdk,
             "minimum_os": minimum_os,

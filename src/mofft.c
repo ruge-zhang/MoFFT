@@ -15,7 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#include <sys/prctl.h>
+#endif
 
 #define MOFFT_MAX_DEPTH MOFFT_MAX_PLAN_DEPTH
 #define MOFFT_PI 3.141592653589793238462643383279502884
@@ -86,12 +91,14 @@ static void *aligned_allocate(size_t alignment, size_t bytes) {
   return posix_memalign(&result, alignment, bytes) == 0 ? result : NULL;
 }
 
+#ifdef __APPLE__
 static int apple_feature_enabled(const char *name) {
   int value = 0;
   size_t size = sizeof(value);
   return sysctlbyname(name, &value, &size, NULL, 0) == 0 &&
          size == sizeof(value) && value != 0;
 }
+#endif
 
 static int mofft_hardware_supports(int precision_bits) {
   static atomic_int f32_support = ATOMIC_VAR_INIT(-1);
@@ -99,12 +106,30 @@ static int mofft_hardware_supports(int precision_bits) {
   atomic_int *cached = precision_bits == 32 ? &f32_support : &f64_support;
   int value = atomic_load_explicit(cached, memory_order_acquire);
   if (value >= 0) return value;
+#ifdef __APPLE__
   const int supports_sme = apple_feature_enabled("hw.optional.arm.FEAT_SME");
   const int supports_sme2 = apple_feature_enabled("hw.optional.arm.FEAT_SME2");
   int supported = supports_sme && supports_sme2;
   if (precision_bits == 64)
     supported = supported &&
         apple_feature_enabled("hw.optional.arm.FEAT_SME_F64F64");
+#elif defined(__linux__)
+  const unsigned long hwcap = getauxval(AT_HWCAP);
+  const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+  const long sme_vl = prctl(64 /* PR_SME_GET_VL */, 0, 0, 0, 0);
+  int supported = ((hwcap & (1UL << 22)) != 0) &&
+                  ((hwcap2 & (1UL << 23)) != 0) &&
+                  sme_vl >= 0 && ((sme_vl & 0xffffL) == 64L);
+#ifndef MOFFT_SME1_PORT
+  supported = supported && ((hwcap2 & (1UL << 37)) != 0);
+#endif
+  if (precision_bits == 32)
+    supported = supported && ((hwcap2 & (1UL << 29)) != 0);
+  else
+    supported = supported && ((hwcap2 & (1UL << 25)) != 0);
+#else
+  int supported = 0;
+#endif
   int expected = -1;
   atomic_compare_exchange_strong_explicit(
       cached, &expected, supported, memory_order_release,
@@ -1620,6 +1645,7 @@ const char *mofft_build_id(void) { return MOFFT_BINARY_ID; }
 
 static int mofft_get_cpu_family(uint32_t *family) {
   if (!family) return 0;
+#ifdef __APPLE__
   uint32_t value = 0;
   size_t size = sizeof(value);
   if (sysctlbyname("hw.cpufamily", &value, &size, NULL, 0) != 0 ||
@@ -1627,6 +1653,29 @@ static int mofft_get_cpu_family(uint32_t *family) {
     return 0;
   *family = value;
   return 1;
+#elif defined(__linux__)
+  uint32_t value = 0;
+  FILE *file = fopen(
+      "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r");
+  if (file) {
+    char buffer[64];
+    if (fgets(buffer, sizeof(buffer), file)) {
+      errno = 0;
+      char *end = NULL;
+      const unsigned long long raw = strtoull(buffer, &end, 0);
+      if (errno == 0 && end && end != buffer)
+        value = (uint32_t)(raw ^ (raw >> 32));
+    }
+    fclose(file);
+  }
+  if (value == 0)
+    value = (uint32_t)(getauxval(AT_HWCAP2) & 0xffffffffUL);
+  if (value == 0) return 0;
+  *family = value;
+  return 1;
+#else
+  return 0;
+#endif
 }
 
 static int mofft_recipe_id_is_valid(const char *id) {

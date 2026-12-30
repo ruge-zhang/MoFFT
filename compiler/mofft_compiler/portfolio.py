@@ -182,12 +182,15 @@ def _portfolio_wrapper_source() -> str:
 
 def _generate_bank(profile: MachineProfile, output: Path,
                    radices: tuple[int, ...], bank: int, family: str,
-                   predicate, temp_tile_rotation: str) -> dict:
+                   predicate, temp_tile_rotation: str, *,
+                   sme1: bool = False) -> dict:
+    if sme1 and "sme2" in profile.architecture.lower():
+        raise ValueError("SME1 portfolio generation requires an explicitly labeled SME1 profile")
     selected_backend = backend_for_architecture(profile.architecture)
     if selected_backend is not ARM_SME_BACKEND:
         raise ValueError(
             f"{selected_backend.name} requires its own portfolio source generator")
-    target = selected_backend.target(profile)
+    target = selected_backend.target(profile, sme1=sme1)
     output.mkdir(parents=True, exist_ok=True)
     sources: dict[str, list[str]] = {precision: [] for precision in PRECISIONS}
     declarations: list[str] = []
@@ -327,6 +330,8 @@ def _generate_bank(profile: MachineProfile, output: Path,
         "emitted_kernel_count": kernel_count,
         "selections": selections,
     }
+    if sme1:
+        manifest["sme1_port"] = True
     canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     manifest["input_sha256"] = sha256(canonical.encode()).hexdigest()
     (output / "manifest.json").write_text(
@@ -336,7 +341,8 @@ def _generate_bank(profile: MachineProfile, output: Path,
 
 def generate_portfolio(profile: MachineProfile, output: str | Path,
                        radices: tuple[int, ...] = RADICES,
-                       temp_tile_rotation: str = "auto") -> dict:
+                       temp_tile_rotation: str = "auto", *,
+                       sme1: bool = False) -> dict:
     """Generate the three namespaced alternative banks and wrapper API.
 
     The caller separately invokes the ordinary generator in ``output`` to
@@ -358,7 +364,7 @@ def generate_portfolio(profile: MachineProfile, output: str | Path,
     for bank, family, predicate in _BANK_FAMILIES:
         manifests.append(_generate_bank(
             profile, output_path / f"bank{bank}", normalized_radices,
-            bank, family, predicate, temp_tile_rotation))
+            bank, family, predicate, temp_tile_rotation, sme1=sme1))
     (output_path / "mofft_kernel_portfolio.h").write_text(
         _portfolio_wrapper_header())
     (output_path / "mofft_kernel_portfolio.c").write_text(
@@ -380,12 +386,14 @@ def generate_main(argv: list[str] | None = None) -> None:
                         default=",".join(str(x) for x in RADICES))
     parser.add_argument("--temp-tile-rotation",
                         choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--sme1", action="store_true",
+                        help="emit SME1-compatible portfolio banks")
     args = parser.parse_args(argv)
     profile = MachineProfile.load(args.profile)
     radices = (args.radices if isinstance(args.radices, tuple)
                else _radices(args.radices))
     summary = generate_portfolio(profile, args.output, radices,
-                                 args.temp_tile_rotation)
+                                 args.temp_tile_rotation, sme1=args.sme1)
     print(json.dumps({
         "output": Path(args.output).name or ".",
         "profile": profile.name,

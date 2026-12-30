@@ -274,6 +274,30 @@ the source tree. FFTW is optional for normal builds and is enabled with
 Anyone redistributing an FFTW-linked binary must comply with the applicable
 FFTW license terms.
 
+## Opt-in Linux AArch64 SME1 build
+
+MoFFT also provides an opt-in source build for Linux AArch64 systems with
+512-bit Arm SME (`FEAT_SME`, plus `FEAT_SME_F64F64` for FP64). The default
+Apple SME2 build path and generated SME2 kernels are unchanged when
+`MOFFT_SME1_PORT` is `OFF`.
+
+Requirements: Linux AArch64 with OS-enabled 512-bit SME streaming vector
+length, Clang with Arm SME ACLE (`<arm_sme.h>`) and `compiler-rt`, CMake 3.24
+or newer, and Python 3.10 or newer.
+
+```sh
+cmake -S . -B build-sme1 -DCMAKE_BUILD_TYPE=Release \
+  -DMOFFT_SME1_PORT=ON \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++
+cmake --build build-sme1 -j
+ctest --test-dir build-sme1 --output-on-failure
+```
+
+To calibrate on a Linux SME1 target, run `build-sme1/mofft_microbench` and pass
+`--sme1` to `python3 -m mofft_compiler.calibrate`. Candidate validation uses
+`--sme1` via `cmake --build build-sme1 --target mofft_validate_candidates`.
+
 
 ## Microbenchmark references
 

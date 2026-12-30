@@ -39,7 +39,8 @@ do not run Python, calibration, or kernel generation to build this package.
 
 Requirements: Apple M5, macOS 26.4 or newer, Apple Clang 21 with SME/SME2 ACLE
 support, and CMake 3.24 or newer. FP64 additionally requires SME F64F64.
-Only this M5/macOS configuration is validated for this preview.
+Only this M5/macOS configuration is validated for this preview. For opt-in
+Linux AArch64 SME1 source builds, see [REPRODUCING.md](REPRODUCING.md#opt-in-linux-aarch64-sme1-build).
 
 ```sh
 curl -LO https://github.com/ruge-zhang/MoFFT/releases/download/v0.4.0-preview.1/mofft-0.4.0-preview.1.tar.gz

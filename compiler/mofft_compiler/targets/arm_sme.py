@@ -11,9 +11,12 @@ from ..mapping import MatrixMapping
 from .base import TargetCapabilities
 
 
-def arm_sme_target(vector_bits: int = 512) -> TargetCapabilities:
+def arm_sme_target(vector_bits: int = 512, *,
+                   sme1: bool = False) -> TargetCapabilities:
+    if sme1 and vector_bits != 512:
+        raise ValueError("the SME1 target is restricted to a 512-bit streaming VL")
     return TargetCapabilities(
-        name="arm-sme",
+        name="arm-sme1" if sme1 else "arm-sme",
         vector_bits=vector_bits,
         vector_registers=32,
         accumulator_tiles_fp32=4,
@@ -32,9 +35,10 @@ def arm_sme_target(vector_bits: int = 512) -> TargetCapabilities:
             ("matrix_extract_horizontal", "za_extract"),
             ("matrix_extract_group", "za_extract_vg{matrix_group_width}"),
             ("matrix_extract_vertical", "za_extract"),
-            ("load", "sve_load"), ("load2", "sve_load"),
-            ("store", "sve_store"), ("store2", "sve_store"),
+            ("load", "sve_load"), ("load2", "sve_load2" if sme1 else "sve_load"),
+            ("store", "sve_store"), ("store2", "sve_store2" if sme1 else "sve_store"),
         ),
+        grouped_vector_ops=not sme1,
     )
 
 

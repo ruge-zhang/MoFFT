@@ -1,6 +1,12 @@
 .text
 .p2align 2
 
+#ifdef __APPLE__
+#define CSYM(name) _##name
+#else
+#define CSYM(name) name
+#endif
+
 // Each kernel executes eight measured instructions per loop iteration.  The
 // entry/exit transition is outside that count.  Independent destinations are
 // selected by the ilp argument encoded in the function name.
@@ -31,9 +37,9 @@
 .endm
 
 .macro VEC_KERNEL name, op, lane, ilp
-.globl _\name
+.globl CSYM(\name)
 .p2align 4
-_\name:
+CSYM(\name):
   PROLOGUE
 1:
   \op z0.\lane, p0/m, z0.\lane, z7.\lane
@@ -67,9 +73,9 @@ _\name:
 .endm
 
 .macro FMLA_KERNEL name, lane, ilp
-.globl _\name
+.globl CSYM(\name)
 .p2align 4
-_\name:
+CSYM(\name):
   PROLOGUE
 1:
   fmla z0.\lane, p0/m, z6.\lane, z7.\lane
@@ -103,9 +109,9 @@ _\name:
 .endm
 
 .macro FMOPA_KERNEL name, lane, ilp
-.globl _\name
+.globl CSYM(\name)
 .p2align 4
-_\name:
+CSYM(\name):
   PROLOGUE
   zero {za}
 1:
@@ -171,10 +177,11 @@ FMOPA_KERNEL mofft_mb_fmopa_fp64_i2, d, 2
 FMOPA_KERNEL mofft_mb_fmopa_fp64_i4, d, 4
 FMOPA_KERNEL mofft_mb_fmopa_fp64_i8, d, 8
 
+#ifndef MOFFT_SME1_PORT
 .macro FMLAM_KERNEL name, lane, ilp, width
-.globl _\name
+.globl CSYM(\name)
 .p2align 4
-_\name:
+CSYM(\name):
   PROLOGUE
   zero {za}
   mov w8, #0
@@ -233,11 +240,12 @@ _\name:
   mov x0, #8
   EPILOGUE
 .endm
+#endif
 
 .macro ZAREAD_KERNEL name, lane, ilp
-.globl _\name
+.globl CSYM(\name)
 .p2align 4
-_\name:
+CSYM(\name):
   PROLOGUE
   zero {za}
   mov w12, #0
@@ -265,6 +273,7 @@ _\name:
   EPILOGUE
 .endm
 
+#ifndef MOFFT_SME1_PORT
 FMLAM_KERNEL mofft_mb_fmla_m_vg2_fp32_i1, s, 1, 2
 FMLAM_KERNEL mofft_mb_fmla_m_vg2_fp32_i2, s, 2, 2
 FMLAM_KERNEL mofft_mb_fmla_m_vg2_fp32_i4, s, 4, 2
@@ -277,6 +286,167 @@ FMLAM_KERNEL mofft_mb_fmla_m_vg2_fp64_i4, d, 4, 2
 FMLAM_KERNEL mofft_mb_fmla_m_vg4_fp64_i1, d, 1, 4
 FMLAM_KERNEL mofft_mb_fmla_m_vg4_fp64_i2, d, 2, 4
 FMLAM_KERNEL mofft_mb_fmla_m_vg4_fp64_i4, d, 4, 4
+#else
+// Streaming-SVE sequential ring load/store probes (x0 = iterations, x1 = 8 KiB buffer).
+.macro MEM1_KERNEL name, op, lane, ilp
+.globl CSYM(\name)
+.p2align 4
+CSYM(\name):
+  PROLOGUE
+  mov x2, #0
+1:
+  add x3, x1, x2
+  \op {z0.\lane}, p0/z, [x3]
+.if \ilp >= 2
+  \op {z1.\lane}, p0/z, [x3, #1, mul vl]
+.else
+  \op {z0.\lane}, p0/z, [x3, #1, mul vl]
+.endif
+.if \ilp >= 4
+  \op {z2.\lane}, p0/z, [x3, #2, mul vl]
+  \op {z3.\lane}, p0/z, [x3, #3, mul vl]
+.else
+  \op {z0.\lane}, p0/z, [x3, #2, mul vl]
+  \op {z1.\lane}, p0/z, [x3, #3, mul vl]
+.endif
+  \op {z0.\lane}, p0/z, [x3, #4, mul vl]
+  \op {z1.\lane}, p0/z, [x3, #5, mul vl]
+  \op {z2.\lane}, p0/z, [x3, #6, mul vl]
+  \op {z3.\lane}, p0/z, [x3, #7, mul vl]
+  add x2, x2, #512
+  and x2, x2, #0x1e00
+  subs x0, x0, #1
+  b.ne 1b
+  mov x0, #8
+  EPILOGUE
+.endm
+
+.macro STORE1_KERNEL name, op, lane, ilp
+.globl CSYM(\name)
+.p2align 4
+CSYM(\name):
+  PROLOGUE
+  mov x2, #0
+1:
+  add x3, x1, x2
+  \op {z0.\lane}, p0, [x3]
+.if \ilp >= 2
+  \op {z1.\lane}, p0, [x3, #1, mul vl]
+.else
+  \op {z0.\lane}, p0, [x3, #1, mul vl]
+.endif
+.if \ilp >= 4
+  \op {z2.\lane}, p0, [x3, #2, mul vl]
+  \op {z3.\lane}, p0, [x3, #3, mul vl]
+.else
+  \op {z0.\lane}, p0, [x3, #2, mul vl]
+  \op {z1.\lane}, p0, [x3, #3, mul vl]
+.endif
+  \op {z0.\lane}, p0, [x3, #4, mul vl]
+  \op {z1.\lane}, p0, [x3, #5, mul vl]
+  \op {z2.\lane}, p0, [x3, #6, mul vl]
+  \op {z3.\lane}, p0, [x3, #7, mul vl]
+  add x2, x2, #512
+  and x2, x2, #0x1e00
+  subs x0, x0, #1
+  b.ne 1b
+  mov x0, #8
+  EPILOGUE
+.endm
+
+.macro MEM2_KERNEL name, op, lane, ilp
+.globl CSYM(\name)
+.p2align 4
+CSYM(\name):
+  PROLOGUE
+  mov x2, #0
+1:
+  add x3, x1, x2
+  \op {z0.\lane, z1.\lane}, p0/z, [x3]
+.if \ilp >= 2
+  \op {z2.\lane, z3.\lane}, p0/z, [x3, #2, mul vl]
+.else
+  \op {z0.\lane, z1.\lane}, p0/z, [x3, #2, mul vl]
+.endif
+.if \ilp >= 4
+  \op {z4.\lane, z5.\lane}, p0/z, [x3, #4, mul vl]
+  \op {z6.\lane, z7.\lane}, p0/z, [x3, #6, mul vl]
+.else
+  \op {z0.\lane, z1.\lane}, p0/z, [x3, #4, mul vl]
+  \op {z2.\lane, z3.\lane}, p0/z, [x3, #6, mul vl]
+.endif
+  add x3, x3, #512
+  \op {z0.\lane, z1.\lane}, p0/z, [x3]
+  \op {z2.\lane, z3.\lane}, p0/z, [x3, #2, mul vl]
+  \op {z4.\lane, z5.\lane}, p0/z, [x3, #4, mul vl]
+  \op {z6.\lane, z7.\lane}, p0/z, [x3, #6, mul vl]
+  add x2, x2, #1024
+  and x2, x2, #0x1c00
+  subs x0, x0, #1
+  b.ne 1b
+  mov x0, #8
+  EPILOGUE
+.endm
+
+.macro STORE2_KERNEL name, op, lane, ilp
+.globl CSYM(\name)
+.p2align 4
+CSYM(\name):
+  PROLOGUE
+  mov x2, #0
+1:
+  add x3, x1, x2
+  \op {z0.\lane, z1.\lane}, p0, [x3]
+.if \ilp >= 2
+  \op {z2.\lane, z3.\lane}, p0, [x3, #2, mul vl]
+.else
+  \op {z0.\lane, z1.\lane}, p0, [x3, #2, mul vl]
+.endif
+.if \ilp >= 4
+  \op {z4.\lane, z5.\lane}, p0, [x3, #4, mul vl]
+  \op {z6.\lane, z7.\lane}, p0, [x3, #6, mul vl]
+.else
+  \op {z0.\lane, z1.\lane}, p0, [x3, #4, mul vl]
+  \op {z2.\lane, z3.\lane}, p0, [x3, #6, mul vl]
+.endif
+  add x3, x3, #512
+  \op {z0.\lane, z1.\lane}, p0, [x3]
+  \op {z2.\lane, z3.\lane}, p0, [x3, #2, mul vl]
+  \op {z4.\lane, z5.\lane}, p0, [x3, #4, mul vl]
+  \op {z6.\lane, z7.\lane}, p0, [x3, #6, mul vl]
+  add x2, x2, #1024
+  and x2, x2, #0x1c00
+  subs x0, x0, #1
+  b.ne 1b
+  mov x0, #8
+  EPILOGUE
+.endm
+
+MEM1_KERNEL mofft_mb_load_fp32_i1, ld1w, s, 1
+MEM1_KERNEL mofft_mb_load_fp32_i2, ld1w, s, 2
+MEM1_KERNEL mofft_mb_load_fp32_i4, ld1w, s, 4
+MEM1_KERNEL mofft_mb_load_fp64_i1, ld1d, d, 1
+MEM1_KERNEL mofft_mb_load_fp64_i2, ld1d, d, 2
+MEM1_KERNEL mofft_mb_load_fp64_i4, ld1d, d, 4
+MEM2_KERNEL mofft_mb_load2_fp32_i1, ld2w, s, 1
+MEM2_KERNEL mofft_mb_load2_fp32_i2, ld2w, s, 2
+MEM2_KERNEL mofft_mb_load2_fp32_i4, ld2w, s, 4
+MEM2_KERNEL mofft_mb_load2_fp64_i1, ld2d, d, 1
+MEM2_KERNEL mofft_mb_load2_fp64_i2, ld2d, d, 2
+MEM2_KERNEL mofft_mb_load2_fp64_i4, ld2d, d, 4
+STORE1_KERNEL mofft_mb_store_fp32_i1, st1w, s, 1
+STORE1_KERNEL mofft_mb_store_fp32_i2, st1w, s, 2
+STORE1_KERNEL mofft_mb_store_fp32_i4, st1w, s, 4
+STORE1_KERNEL mofft_mb_store_fp64_i1, st1d, d, 1
+STORE1_KERNEL mofft_mb_store_fp64_i2, st1d, d, 2
+STORE1_KERNEL mofft_mb_store_fp64_i4, st1d, d, 4
+STORE2_KERNEL mofft_mb_store2_fp32_i1, st2w, s, 1
+STORE2_KERNEL mofft_mb_store2_fp32_i2, st2w, s, 2
+STORE2_KERNEL mofft_mb_store2_fp32_i4, st2w, s, 4
+STORE2_KERNEL mofft_mb_store2_fp64_i1, st2d, d, 1
+STORE2_KERNEL mofft_mb_store2_fp64_i2, st2d, d, 2
+STORE2_KERNEL mofft_mb_store2_fp64_i4, st2d, d, 4
+#endif
 ZAREAD_KERNEL mofft_mb_za_slice_fp32_i1, s, 1
 ZAREAD_KERNEL mofft_mb_za_slice_fp32_i2, s, 2
 ZAREAD_KERNEL mofft_mb_za_slice_fp32_i4, s, 4
@@ -285,9 +455,9 @@ ZAREAD_KERNEL mofft_mb_za_slice_fp64_i2, d, 2
 ZAREAD_KERNEL mofft_mb_za_slice_fp64_i4, d, 4
 
 .macro MIXED_KERNEL name, lane
-.globl _\name
+.globl CSYM(\name)
 .p2align 4
-_\name:
+CSYM(\name):
   PROLOGUE
   zero {za}
 1:
@@ -308,9 +478,9 @@ MIXED_KERNEL mofft_mb_mixed_add_fmopa_fp32_i4, s
 MIXED_KERNEL mofft_mb_mixed_add_fmopa_fp64_i4, d
 
 // Dedicated transition timing: x0 transitions, x0 returned.
-.globl _mofft_mb_transition
+.globl CSYM(mofft_mb_transition)
 .p2align 4
-_mofft_mb_transition:
+CSYM(mofft_mb_transition):
   // Streaming-mode transitions may invalidate the non-streaming vector
   // register contents. Preserve the ABI callee-saved low 64-bit lanes just as
   // the instruction kernels do; the C timing harness keeps scale constants in
@@ -331,4 +501,8 @@ _mofft_mb_transition:
   ldp d8, d9, [sp], #16
   ret
 
+#ifdef __APPLE__
 .subsections_via_symbols
+#elif defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
+#endif

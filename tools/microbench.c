@@ -2,7 +2,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/utsname.h>
+#endif
 #include <time.h>
 
 typedef unsigned long long (*kernel_fn)(unsigned long long);
@@ -15,10 +19,23 @@ DECL(add, fp64, 1); DECL(add, fp64, 2); DECL(add, fp64, 4); DECL(add, fp64, 8);
 DECL(sub, fp64, 1); DECL(sub, fp64, 2); DECL(sub, fp64, 4); DECL(sub, fp64, 8);
 DECL(fmla_v, fp64, 1); DECL(fmla_v, fp64, 2); DECL(fmla_v, fp64, 4); DECL(fmla_v, fp64, 8);
 DECL(fmopa, fp64, 1); DECL(fmopa, fp64, 2); DECL(fmopa, fp64, 4); DECL(fmopa, fp64, 8);
+#ifndef MOFFT_SME1_PORT
 DECL(fmla_m_vg2, fp32, 1); DECL(fmla_m_vg2, fp32, 2); DECL(fmla_m_vg2, fp32, 4);
 DECL(fmla_m_vg4, fp32, 1); DECL(fmla_m_vg4, fp32, 2); DECL(fmla_m_vg4, fp32, 4);
 DECL(fmla_m_vg2, fp64, 1); DECL(fmla_m_vg2, fp64, 2); DECL(fmla_m_vg2, fp64, 4);
 DECL(fmla_m_vg4, fp64, 1); DECL(fmla_m_vg4, fp64, 2); DECL(fmla_m_vg4, fp64, 4);
+#else
+typedef unsigned long long (*buf_kernel_fn)(unsigned long long, void *);
+#define BDECL(op, p, i) extern unsigned long long mofft_mb_##op##_##p##_i##i(unsigned long long, void *)
+BDECL(load, fp32, 1); BDECL(load, fp32, 2); BDECL(load, fp32, 4);
+BDECL(load, fp64, 1); BDECL(load, fp64, 2); BDECL(load, fp64, 4);
+BDECL(load2, fp32, 1); BDECL(load2, fp32, 2); BDECL(load2, fp32, 4);
+BDECL(load2, fp64, 1); BDECL(load2, fp64, 2); BDECL(load2, fp64, 4);
+BDECL(store, fp32, 1); BDECL(store, fp32, 2); BDECL(store, fp32, 4);
+BDECL(store, fp64, 1); BDECL(store, fp64, 2); BDECL(store, fp64, 4);
+BDECL(store2, fp32, 1); BDECL(store2, fp32, 2); BDECL(store2, fp32, 4);
+BDECL(store2, fp64, 1); BDECL(store2, fp64, 2); BDECL(store2, fp64, 4);
+#endif
 DECL(za_slice, fp32, 1); DECL(za_slice, fp32, 2); DECL(za_slice, fp32, 4);
 DECL(za_slice, fp64, 1); DECL(za_slice, fp64, 2); DECL(za_slice, fp64, 4);
 DECL(mixed_add_fmopa, fp32, 4); DECL(mixed_add_fmopa, fp64, 4);
@@ -35,14 +52,31 @@ static const struct item items[] = {
   ITEM(sub,fp64,1), ITEM(sub,fp64,2), ITEM(sub,fp64,4), ITEM(sub,fp64,8),
   ITEM(fmla_v,fp64,1), ITEM(fmla_v,fp64,2), ITEM(fmla_v,fp64,4), ITEM(fmla_v,fp64,8),
   ITEM(fmopa,fp64,1), ITEM(fmopa,fp64,2), ITEM(fmopa,fp64,4), ITEM(fmopa,fp64,8),
+#ifndef MOFFT_SME1_PORT
   ITEM(fmla_m_vg2,fp32,1), ITEM(fmla_m_vg2,fp32,2), ITEM(fmla_m_vg2,fp32,4),
   ITEM(fmla_m_vg4,fp32,1), ITEM(fmla_m_vg4,fp32,2), ITEM(fmla_m_vg4,fp32,4),
   ITEM(fmla_m_vg2,fp64,1), ITEM(fmla_m_vg2,fp64,2), ITEM(fmla_m_vg2,fp64,4),
   ITEM(fmla_m_vg4,fp64,1), ITEM(fmla_m_vg4,fp64,2), ITEM(fmla_m_vg4,fp64,4),
+#endif
   ITEM(za_slice,fp32,1), ITEM(za_slice,fp32,2), ITEM(za_slice,fp32,4),
   ITEM(za_slice,fp64,1), ITEM(za_slice,fp64,2), ITEM(za_slice,fp64,4),
   ITEM(mixed_add_fmopa,fp32,4), ITEM(mixed_add_fmopa,fp64,4)
 };
+
+#ifdef MOFFT_SME1_PORT
+struct buf_item { const char *op, *precision; int ilp; buf_kernel_fn fn; };
+#define BITEM(op,p,i) {#op, #p, i, mofft_mb_##op##_##p##_i##i}
+static const struct buf_item buf_items[] = {
+  BITEM(load,fp32,1), BITEM(load,fp32,2), BITEM(load,fp32,4),
+  BITEM(load,fp64,1), BITEM(load,fp64,2), BITEM(load,fp64,4),
+  BITEM(load2,fp32,1), BITEM(load2,fp32,2), BITEM(load2,fp32,4),
+  BITEM(load2,fp64,1), BITEM(load2,fp64,2), BITEM(load2,fp64,4),
+  BITEM(store,fp32,1), BITEM(store,fp32,2), BITEM(store,fp32,4),
+  BITEM(store,fp64,1), BITEM(store,fp64,2), BITEM(store,fp64,4),
+  BITEM(store2,fp32,1), BITEM(store2,fp32,2), BITEM(store2,fp32,4),
+  BITEM(store2,fp64,1), BITEM(store2,fp64,2), BITEM(store2,fp64,4)
+};
+#endif
 
 __attribute__((noinline,optnone)) static unsigned long long now_ns(void) {
   struct timespec timestamp;
@@ -62,6 +96,7 @@ static double measurable_seconds(double value) {
 static int cmp_double(const void *a, const void *b) {
   double x=*(const double*)a, y=*(const double*)b; return (x>y)-(x<y);
 }
+#ifdef __APPLE__
 static void sysctl_string(const char *key, char *out, size_t cap) {
   size_t n=cap; if (sysctlbyname(key,out,&n,NULL,0)!=0) snprintf(out,cap,"unknown");
 }
@@ -69,6 +104,46 @@ static uint64_t sysctl_u64(const char *key, uint64_t fallback) {
   uint64_t value=0; size_t n=sizeof value;
   return sysctlbyname(key,&value,&n,NULL,0)==0 ? value : fallback;
 }
+#elif defined(__linux__)
+static int read_sysfs_token(const char *path, char *out, size_t cap) {
+  FILE *f=fopen(path,"r");
+  if (!f) return 0;
+  int ok=fgets(out,(int)cap,f)!=NULL;
+  fclose(f);
+  if (!ok) return 0;
+  size_t len=strlen(out);
+  while (len>0 && (out[len-1]=='\n' || out[len-1]=='\r' || out[len-1]==' ')) out[--len]='\0';
+  return len>0;
+}
+static uint64_t parse_size_token(const char *s, uint64_t fallback) {
+  char *end=NULL;
+  unsigned long long v=strtoull(s,&end,10);
+  if (!end || end==s) return fallback;
+  if (*end=='K' || *end=='k') v*=1024ULL;
+  else if (*end=='M' || *end=='m') v*=1024ULL*1024ULL;
+  else if (*end=='G' || *end=='g') v*=1024ULL*1024ULL*1024ULL;
+  return (uint64_t)v;
+}
+static void read_linux_cache_info(uint64_t *line_bytes, uint64_t *l1d_bytes, uint64_t *l2_bytes) {
+  for (int idx=0; idx<8; ++idx) {
+    char path[128], level[32], type[32], size_s[32], line_s[32];
+    snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu0/cache/index%d/level",idx);
+    if (!read_sysfs_token(path,level,sizeof level)) continue;
+    snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu0/cache/index%d/type",idx);
+    if (!read_sysfs_token(path,type,sizeof type)) continue;
+    snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu0/cache/index%d/size",idx);
+    if (!read_sysfs_token(path,size_s,sizeof size_s)) continue;
+    if (!strcmp(level,"1") && (!strcmp(type,"Data") || !strcmp(type,"Unified"))) {
+      *l1d_bytes=parse_size_token(size_s,*l1d_bytes);
+      snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu0/cache/index%d/coherency_line_size",idx);
+      if (read_sysfs_token(path,line_s,sizeof line_s))
+        *line_bytes=parse_size_token(line_s,*line_bytes);
+    } else if (!strcmp(level,"2")) {
+      *l2_bytes=parse_size_token(size_s,*l2_bytes);
+    }
+  }
+}
+#endif
 static void memory_read(const double *data, size_t count, size_t passes) {
   for(size_t pass=0;pass<passes;++pass)
     for(size_t i=0;i<count;i+=16) {
@@ -171,12 +246,30 @@ int main(int argc, char **argv) {
   if (formal && !confirmed) { fprintf(stderr,"formal calibration requires --exclusive-confirmed\n"); return 2; }
   if (formal && (iterations<200000 || samples<9)) { fprintf(stderr,"formal calibration requires at least 200000 iterations and 9 samples\n"); return 2; }
   if (formal && load[0]>2.0) { fprintf(stderr,"formal calibration refused: load average %.3f\n",load[0]); return 2; }
-  char model[128], os[128]; sysctl_string("hw.model",model,sizeof model); sysctl_string("kern.osproductversion",os,sizeof os);
-  uint64_t line_bytes=sysctl_u64("hw.cachelinesize",128);
-  uint64_t l1d_bytes=sysctl_u64("hw.perflevel0.l1dcachesize",
+  char model[128], os[128];
+  uint64_t line_bytes=64, l1d_bytes=64*1024, l2_bytes=1024*1024;
+#ifdef __APPLE__
+  sysctl_string("hw.model",model,sizeof model);
+  sysctl_string("kern.osproductversion",os,sizeof os);
+  line_bytes=sysctl_u64("hw.cachelinesize",128);
+  l1d_bytes=sysctl_u64("hw.perflevel0.l1dcachesize",
                        sysctl_u64("hw.l1dcachesize",64*1024));
-  uint64_t l2_bytes=sysctl_u64("hw.perflevel0.l2cachesize",
+  l2_bytes=sysctl_u64("hw.perflevel0.l2cachesize",
                       sysctl_u64("hw.l2cachesize",4*1024*1024));
+#elif defined(__linux__)
+  struct utsname u;
+  if (uname(&u)==0) {
+    snprintf(model,sizeof model,"%s",u.machine);
+    snprintf(os,sizeof os,"%s",u.release);
+  } else {
+    snprintf(model,sizeof model,"unknown");
+    snprintf(os,sizeof os,"unknown");
+  }
+  read_linux_cache_info(&line_bytes,&l1d_bytes,&l2_bytes);
+#else
+  snprintf(model,sizeof model,"unknown");
+  snprintf(os,sizeof os,"unknown");
+#endif
   printf("{\n  \"schema_version\": 1,\n  \"machine\": \"%s\",\n  \"os\": \"%s\",\n",model,os);
   printf("  \"formal_measurement\": %s,\n  \"load_average\": [%.6g, %.6g, %.6g],\n",formal?"true":"false",load[0],load[1],load[2]);
   printf("  \"iterations\": %llu,\n  \"samples_per_case\": %d,\n  \"cases\": [\n",iterations,samples);
@@ -189,6 +282,20 @@ int main(int argc, char **argv) {
     if (!first) printf(",\n"); first=0;
     printf("    {\"operation\":\"%s\",\"precision\":\"%s\",\"ilp\":%d,\"instructions\":%llu,\"median_seconds\":%.12g,\"instructions_per_second\":%.12g}",items[k].op,items[k].precision,items[k].ilp,iterations*8,med,(double)(iterations*8)/med);
   }
+#ifdef MOFFT_SME1_PORT
+  void *ring=NULL;
+  if (posix_memalign(&ring,128,16384)!=0) return 1;
+  memset(ring,0,16384);
+  for (size_t k=0;k<sizeof(buf_items)/sizeof(buf_items[0]);k++) {
+    double values[99]; buf_items[k].fn(2000,ring);
+    for (int s=0;s<samples;s++) { unsigned long long t0=now_ns(); buf_items[k].fn(iterations,ring); unsigned long long t1=now_ns(); values[s]=seconds(t1-t0); }
+    qsort(values,samples,sizeof(double),cmp_double);
+    double med=measurable_seconds(values[samples/2]);
+    if (!first) printf(",\n"); first=0;
+    printf("    {\"operation\":\"%s\",\"precision\":\"%s\",\"ilp\":%d,\"instructions\":%llu,\"median_seconds\":%.12g,\"instructions_per_second\":%.12g}",buf_items[k].op,buf_items[k].precision,buf_items[k].ilp,iterations*8,med,(double)(iterations*8)/med);
+  }
+  free(ring);
+#endif
   double transitions[99]; mofft_mb_transition(100);
   for(int s=0;s<samples;s++){ unsigned long long t0=now_ns(); mofft_mb_transition(iterations); unsigned long long t1=now_ns(); transitions[s]=seconds(t1-t0); }
   qsort(transitions,samples,sizeof(double),cmp_double);

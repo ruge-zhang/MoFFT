@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import subprocess
+import sys
 from pathlib import Path
 
 RADICES = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64}
@@ -88,9 +90,14 @@ def main() -> None:
                 f"generated profile {expected_profile!r}")
         if wisdom.get("kernel_input_sha256") != expected_hash:
             raise ValueError("wisdom was measured with different generated kernels")
-        machine = args.target_machine or subprocess.run(
-            ["sysctl", "-n", "hw.model"], check=True, capture_output=True,
-            text=True).stdout.strip()
+        if args.target_machine:
+            machine = args.target_machine
+        elif sys.platform == "darwin":
+            machine = subprocess.run(
+                ["sysctl", "-n", "hw.model"], check=True, capture_output=True,
+                text=True).stdout.strip()
+        else:
+            machine = platform.machine()
         if wisdom.get("machine") != machine:
             raise ValueError(
                 f"wisdom machine {wisdom.get('machine')!r} does not match "

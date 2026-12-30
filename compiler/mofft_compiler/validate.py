@@ -5,10 +5,12 @@ import json
 from pathlib import Path
 import platform
 import re
+import shlex
 import statistics
 import subprocess
 import tempfile
 
+from .backends import backend_for_architecture
 from .emitter import (RADICES, _compiler_digest, emit_candidate_source,
                       profile_digest)
 from .patterns import Candidate, enumerate_candidates
@@ -251,6 +253,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--keep", type=Path)
     parser.add_argument("--emit-source", type=Path,
                         help="write the candidate corpus without compiling it")
+    parser.add_argument("--sme1", action="store_true",
+                        help="validate SME1-compatible candidates on Linux AArch64")
+    parser.add_argument("--ldflags", default="",
+                        help="extra linker flags when compiling the validation harness")
     args = parser.parse_args(argv)
     radices = tuple(int(value) for value in args.radices.split(",") if value)
     precisions = tuple(value for value in args.precisions.split(",") if value)
@@ -271,15 +277,25 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(f"unknown contexts: {sorted(invalid_contexts)}")
     if args.benchmark_output is not None and args.profile is None:
         parser.error("--benchmark-output requires --profile")
+    target = None
+    if args.sme1:
+        profile_path = (args.profile if args.profile is not None else
+                        args.root / "profiles/linux-sme1-512-bootstrap.json")
+        sme1_profile = MachineProfile.load(profile_path)
+        if "sme2" in sme1_profile.architecture.lower():
+            parser.error("--sme1 requires an explicitly labeled SME1 profile")
+        target = backend_for_architecture(sme1_profile.architecture).target(
+            sme1_profile, sme1=True)
     candidates: list[tuple[Candidate, str, str]] = []
     serial = 0
     for precision in precisions:
         for direction in directions:
             for stage in stages:
                 for radix in radices:
-                    for candidate in enumerate_candidates(radix, precision,
-                                                          stage, direction,
-                                                          args.temp_tile_rotation):
+                    for candidate in enumerate_candidates(
+                            radix, precision, stage, direction,
+                            args.temp_tile_rotation,
+                            **({"target": target} if target is not None else {})):
                         valid_stage_contexts = (
                             {"normal", "broadcast", "direct_broadcast"}
                             if stage == "other" else {"normal", "transposed"})
@@ -304,18 +320,74 @@ def main(argv: list[str] | None = None) -> None:
     source = (args.emit_source.resolve() if args.emit_source else
               work / "candidate_corpus.c")
     executable = work / "candidate_corpus"
-    chunks = [emit_candidate_source(candidate, name, context) +
-              _wrapper(candidate, name, context)
-              for candidate, name, context in candidates]
-    source.write_text("\n".join(chunks) + _harness(candidates))
-    if args.emit_source:
-        print(source)
-        return
-    command = args.cc.split() + [
-        "-O3", "-march=armv9.2-a+sme+sme2+sme-f64f64",
-        "-mno-implicit-sme", f"-I{args.root / 'include'}", str(source),
-        str(args.root / "tests/candidate_entry.S"), "-lm", "-o", str(executable)]
-    subprocess.run(command, check=True)
+    if args.sme1:
+        chunks = []
+        decls = []
+        for candidate, name, context in candidates:
+            entry = f"""
+__attribute__((target("sme")))
+__arm_new("za") __arm_locally_streaming
+void {name}_entry(const void *input, size_t row_stride,
+                  const void *twiddles, size_t twiddle_stride,
+                  void *output, size_t batch) {{
+  {name}_wrapper(input, row_stride, twiddles, twiddle_stride, output, batch);
+}}
+"""
+            chunks.append(emit_candidate_source(candidate, name, context) +
+                          _wrapper(candidate, name, context) + entry)
+            decls.append(
+                f"extern void {name}_entry(const void *, size_t, const void *, "
+                "size_t, void *, size_t);")
+        harness = _harness(candidates)
+        for _, name, _ in candidates:
+            harness = harness.replace(f"(void *){name}_wrapper",
+                                      f"(void *){name}_entry")
+        harness = harness.replace(
+            'extern void mofft_candidate_entry(void *, const void *, size_t, const void *,\n'
+            '                                  size_t, void *, size_t);',
+            "\n".join(decls) + """
+typedef void (*mofft_entry_fn)(const void *, size_t, const void *, size_t, void *, size_t);
+static void mofft_candidate_entry(void *fn, const void *in, size_t rs,
+                                  const void *tw, size_t ts, void *out, size_t n) {
+  ((mofft_entry_fn)fn)(in, rs, tw, ts, out, n);
+}
+""")
+        if args.emit_source:
+            source.write_text("\n".join(chunks) + harness)
+            print(source)
+            return
+        kernels_c = work / "candidate_kernels.c"
+        harness_c = work / "candidate_harness.c"
+        kernels_o = work / "candidate_kernels.o"
+        harness_o = work / "candidate_harness.o"
+        kernels_c.write_text("\n".join(chunks))
+        harness_c.write_text(harness)
+        cc = shlex.split(args.cc)
+        subprocess.run(
+            cc + ["-O3", "-march=armv9.2-a+sme+sme-f64f64",
+                  f"-I{args.root / 'include'}", "-c", str(kernels_c),
+                  "-o", str(kernels_o)], check=True)
+        subprocess.run(
+            cc + ["-O3", "-march=armv9.2-a+nosve",
+                  f"-I{args.root / 'include'}", "-c", str(harness_c),
+                  "-o", str(harness_o)], check=True)
+        subprocess.run(
+            cc + [str(kernels_o), str(harness_o),
+                  *shlex.split(args.ldflags), "-lm", "-o", str(executable)],
+            check=True)
+    else:
+        chunks = [emit_candidate_source(candidate, name, context) +
+                  _wrapper(candidate, name, context)
+                  for candidate, name, context in candidates]
+        source.write_text("\n".join(chunks) + _harness(candidates))
+        if args.emit_source:
+            print(source)
+            return
+        command = args.cc.split() + [
+            "-O3", "-march=armv9.2-a+sme+sme2+sme-f64f64",
+            "-mno-implicit-sme", f"-I{args.root / 'include'}", str(source),
+            str(args.root / "tests/candidate_entry.S"), "-lm", "-o", str(executable)]
+        subprocess.run(command, check=True)
     completed_outputs: list[tuple[int, int, str]] = []
     if args.benchmark:
         for benchmark_batch in benchmark_batches:

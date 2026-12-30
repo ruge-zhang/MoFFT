@@ -17,12 +17,15 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sys/sysctl.h>
 #include <tuple>
 #include <vector>
-#include <pthread/qos.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/utsname.h>
+#include <unistd.h>
 #endif
 
 #ifndef MOFFT_MANIFEST_PATH
@@ -54,18 +57,34 @@ static double median(std::vector<double> values) {
 }
 
 static std::string sysstr(const char *key) {
+#ifdef __APPLE__
   size_t size = 0;
   if (sysctlbyname(key, nullptr, &size, nullptr, 0)) return "unknown";
   std::string value(size, '\0');
   if (sysctlbyname(key, value.data(), &size, nullptr, 0)) return "unknown";
   if (!value.empty() && value.back() == '\0') value.pop_back();
   return value;
+#elif defined(__linux__)
+  struct utsname info{};
+  if (uname(&info) != 0) return "unknown";
+  if (!std::strcmp(key, "hw.model")) return info.machine;
+  if (!std::strcmp(key, "kern.osproductversion")) return info.release;
+  return "unknown";
+#else
+  (void)key;
+  return "unknown";
+#endif
 }
 
 static long long sysint(const char *key) {
+#ifdef __APPLE__
   int value = -1;
   size_t size = sizeof(value);
   return sysctlbyname(key, &value, &size, nullptr, 0) ? -1 : value;
+#else
+  (void)key;
+  return -1;
+#endif
 }
 
 static std::string json_string_field(const std::string &text,
@@ -662,6 +681,16 @@ static std::string default_manifest_path() {
     if (slash != std::string::npos)
       return path.substr(0, slash + 1) + "manifest.json";
   }
+#elif defined(__linux__)
+  char executable[4096];
+  const ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+  if (length > 0) {
+    executable[length] = '\0';
+    std::string path(executable);
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos)
+      return path.substr(0, slash + 1) + "manifest.json";
+  }
 #endif
   return "";
 }
@@ -715,7 +744,9 @@ int main(int argc, char **argv) {
     return 2;
   }
   if (formal && samples < 15) samples = 15;
+#ifdef __APPLE__
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
   double load[3] = {};
   getloadavg(load, 3);
   if (formal && load[0] > 2.0) {

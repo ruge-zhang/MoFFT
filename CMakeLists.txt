@@ -8,6 +8,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
+option(MOFFT_SME1_PORT "Build the opt-in Linux AArch64 SME1 port" OFF)
 option(MOFFT_BUILD_TESTS "Build correctness tests" ON)
 option(MOFFT_BUILD_TOOLS "Build calibration and benchmark tools" ON)
 option(MOFFT_WITH_FFTW "Enable the FFTW comparison benchmark" OFF)
@@ -20,7 +21,13 @@ option(MOFFT_VALIDATE_ALL_CANDIDATES
 option(MOFFT_BUILD_KERNEL_PORTFOLIO
        "Compile the generated Like-Terms, Even-Odd, and Vector-Reuse kernel banks"
        OFF)
-set(MOFFT_PROFILE "${CMAKE_CURRENT_SOURCE_DIR}/profiles/apple-m5-bootstrap.json"
+set(MOFFT_DEFAULT_PROFILE
+    "${CMAKE_CURRENT_SOURCE_DIR}/profiles/apple-m5-bootstrap.json")
+if(MOFFT_SME1_PORT)
+  set(MOFFT_DEFAULT_PROFILE
+      "${CMAKE_CURRENT_SOURCE_DIR}/profiles/linux-sme1-512-bootstrap.json")
+endif()
+set(MOFFT_PROFILE "${MOFFT_DEFAULT_PROFILE}"
     CACHE FILEPATH "Machine profile used by the kernel compiler")
 set(MOFFT_WISDOM "" CACHE FILEPATH
     "Optional mofft-plan-search JSON compiled into the runtime")
@@ -41,7 +48,17 @@ set(MOFFT_TARGET_PROCESSOR "${CMAKE_SYSTEM_PROCESSOR}")
 if(NOT MOFFT_TARGET_PROCESSOR AND CMAKE_OSX_ARCHITECTURES)
   set(MOFFT_TARGET_PROCESSOR "${CMAKE_OSX_ARCHITECTURES}")
 endif()
-if(NOT APPLE OR NOT MOFFT_TARGET_PROCESSOR MATCHES "^(arm64|aarch64)$")
+set(MOFFT_ISA_ARGS)
+set(MOFFT_STREAMING_ENTRY src/streaming_entry.S)
+set(MOFFT_SME1_LINK_FLAGS)
+if(MOFFT_SME1_PORT)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
+     NOT MOFFT_TARGET_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    message(FATAL_ERROR "The SME1 port requires Linux AArch64")
+  endif()
+  set(MOFFT_ISA_ARGS --sme1)
+  set(MOFFT_STREAMING_ENTRY src/streaming_entry_linux.c)
+elseif(NOT APPLE OR NOT MOFFT_TARGET_PROCESSOR MATCHES "^(arm64|aarch64)$")
   message(FATAL_ERROR "MoFFT requires Apple arm64 with SME support")
 endif()
 
@@ -54,7 +71,7 @@ set(MOFFT_ID_SOURCES ${MOFFT_ID_COMPILER_SOURCES}
   "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/mofft.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/mofft.c"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/streaming_entry.S"
+  "${CMAKE_CURRENT_SOURCE_DIR}/${MOFFT_STREAMING_ENTRY}"
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_wisdom.py")
 list(SORT MOFFT_ID_SOURCES)
 set(MOFFT_BINARY_SIGNATURE "MoFFT-plan-recipe-v1|${PROJECT_VERSION}")
@@ -75,14 +92,18 @@ foreach(input IN LISTS MOFFT_ID_INPUTS)
   string(APPEND MOFFT_BINARY_SIGNATURE "|input:${digest}")
 endforeach()
 string(TOUPPER "${CMAKE_BUILD_TYPE}" MOFFT_BUILD_TYPE_UPPER)
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-  set(MOFFT_ID_SDK iphoneos)
+if(MOFFT_SME1_PORT)
+  set(MOFFT_ID_SDK_VERSION "linux")
 else()
-  set(MOFFT_ID_SDK macosx)
+  if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(MOFFT_ID_SDK iphoneos)
+  else()
+    set(MOFFT_ID_SDK macosx)
+  endif()
+  execute_process(COMMAND xcrun --sdk "${MOFFT_ID_SDK}" --show-sdk-version
+    OUTPUT_VARIABLE MOFFT_ID_SDK_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
 endif()
-execute_process(COMMAND xcrun --sdk "${MOFFT_ID_SDK}" --show-sdk-version
-  OUTPUT_VARIABLE MOFFT_ID_SDK_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
-  COMMAND_ERROR_IS_FATAL ANY)
 string(APPEND MOFFT_BINARY_SIGNATURE
   "|${CMAKE_SYSTEM_NAME}|${MOFFT_TARGET_PROCESSOR}"
   "|${CMAKE_C_COMPILER_ID}|${CMAKE_C_COMPILER_VERSION}|${CMAKE_C_COMPILER_TARGET}"
@@ -90,6 +111,9 @@ string(APPEND MOFFT_BINARY_SIGNATURE
   "|${CMAKE_C_FLAGS}|${CMAKE_C_FLAGS_${MOFFT_BUILD_TYPE_UPPER}}"
   "|${MOFFT_BUILD_KERNEL_PORTFOLIO}|${MOFFT_FUSE_FIRST_TRANSPOSE}"
   "|${MOFFT_BROADCAST_REPEATED_TWIDDLES}|${MOFFT_TEMP_TILE_ROTATION}")
+if(MOFFT_SME1_PORT)
+  string(APPEND MOFFT_BINARY_SIGNATURE "|SME1")
+endif()
 string(SHA256 MOFFT_BINARY_ID "${MOFFT_BINARY_SIGNATURE}")
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mofft-build-id.txt"
   CONTENT "@MOFFT_BINARY_ID@\n" @ONLY)
@@ -120,6 +144,7 @@ add_custom_command(
           ${Python3_EXECUTABLE} -m mofft_compiler.cli
           --profile "${MOFFT_PROFILE}" --output "${MOFFT_GENERATED_DIR}"
           --temp-tile-rotation "${MOFFT_TEMP_TILE_ROTATION}"
+          ${MOFFT_ISA_ARGS}
           ${MOFFT_KERNEL_WISDOM_ARGS}
   DEPENDS
     "${MOFFT_PROFILE}"
@@ -169,6 +194,7 @@ if(MOFFT_BUILD_KERNEL_PORTFOLIO)
             ${Python3_EXECUTABLE} -m mofft_compiler.portfolio
             --profile "${MOFFT_PROFILE}" --output "${MOFFT_PORTFOLIO_GENERATED_DIR}"
             --temp-tile-rotation "${MOFFT_TEMP_TILE_ROTATION}"
+            ${MOFFT_ISA_ARGS}
     DEPENDS
       "${MOFFT_PROFILE}"
       ${MOFFT_COMPILER_MODULES}
@@ -207,7 +233,9 @@ set(MOFFT_BUILD_INFO_DEPENDS
   tools/packaging/write_build_info.py "${MOFFT_PROFILE}"
   "${CMAKE_CURRENT_BINARY_DIR}/mofft-build-id.txt"
   "${MOFFT_GENERATED_DIR}/manifest.json")
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(MOFFT_SME1_PORT)
+  set(MOFFT_BUILD_SDK linux)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
   set(MOFFT_BUILD_SDK ios)
 else()
   set(MOFFT_BUILD_SDK macos)
@@ -242,14 +270,41 @@ add_custom_command(
 add_custom_target(mofft_build_info DEPENDS "${MOFFT_BUILD_INFO}")
 add_dependencies(mofft_build_info mofft_generate)
 
+set(MOFFT_KERNEL_OPTIONS "-march=armv9.2-a+sme+sme2+sme-f64f64;-mno-implicit-sme")
+if(MOFFT_SME1_PORT)
+  set(MOFFT_KERNEL_OPTIONS "-march=armv9.2-a+sme+sme-f64f64")
+  include(CheckCCompilerFlag)
+  check_c_compiler_flag("-mno-implicit-sme" MOFFT_HAS_NO_IMPLICIT_SME)
+  if(MOFFT_HAS_NO_IMPLICIT_SME)
+    list(APPEND MOFFT_KERNEL_OPTIONS "-mno-implicit-sme")
+  endif()
+  if(NOT CMAKE_EXE_LINKER_FLAGS MATCHES "--rtlib=")
+    include(CheckCSourceCompiles)
+    set(CMAKE_REQUIRED_LINK_OPTIONS "--rtlib=compiler-rt;-lgcc_s")
+    check_c_source_compiles("int main(void) { return 0; }" MOFFT_HAS_COMPILER_RT)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    if(MOFFT_HAS_COMPILER_RT)
+      set(MOFFT_SME1_LINK_FLAGS "--rtlib=compiler-rt" "-lgcc_s")
+    endif()
+  endif()
+endif()
+
 add_library(mofft STATIC
   src/mofft.c
-  src/streaming_entry.S
+  ${MOFFT_STREAMING_ENTRY}
   "${MOFFT_WISDOM_C}"
   "${MOFFT_GENERATED_DIR}/mofft_kernels_fp32.c"
   "${MOFFT_GENERATED_DIR}/mofft_kernels_fp64.c"
   "${MOFFT_GENERATED_DIR}/mofft_kernel_registry.c")
 target_compile_definitions(mofft PRIVATE "MOFFT_BINARY_ID=\"${MOFFT_BINARY_ID}\"")
+if(MOFFT_SME1_PORT)
+  target_compile_definitions(mofft PRIVATE MOFFT_SME1_PORT=1)
+  set_source_files_properties(src/streaming_entry_linux.c
+    PROPERTIES COMPILE_OPTIONS "${MOFFT_KERNEL_OPTIONS}")
+  if(MOFFT_SME1_LINK_FLAGS)
+    target_link_options(mofft INTERFACE ${MOFFT_SME1_LINK_FLAGS})
+  endif()
+endif()
 add_dependencies(mofft mofft_generate mofft_compile_wisdom mofft_build_info)
 if(MOFFT_BUILD_KERNEL_PORTFOLIO)
   set(MOFFT_PORTFOLIO_SOURCES)
@@ -265,7 +320,7 @@ if(MOFFT_BUILD_KERNEL_PORTFOLIO)
   add_dependencies(mofft mofft_generate_kernel_portfolio)
   target_compile_definitions(mofft PRIVATE MOFFT_HAVE_KERNEL_PORTFOLIO=1)
   set_source_files_properties(${MOFFT_PORTFOLIO_SOURCES}
-    PROPERTIES COMPILE_OPTIONS "-march=armv9.2-a+sme+sme2+sme-f64f64;-mno-implicit-sme")
+    PROPERTIES COMPILE_OPTIONS "${MOFFT_KERNEL_OPTIONS}")
   set_source_files_properties(
     "${MOFFT_PORTFOLIO_GENERATED_DIR}/mofft_kernel_portfolio.c"
     PROPERTIES COMPILE_OPTIONS "-march=armv9.2-a+nosve")
@@ -289,7 +344,7 @@ set_source_files_properties(
   ${MOFFT_GENERATED_DIR}/mofft_kernels_fp32.c
   ${MOFFT_GENERATED_DIR}/mofft_kernels_fp64.c
   ${MOFFT_GENERATED_DIR}/mofft_kernel_registry.c
-  PROPERTIES COMPILE_OPTIONS "-march=armv9.2-a+sme+sme2+sme-f64f64;-mno-implicit-sme")
+  PROPERTIES COMPILE_OPTIONS "${MOFFT_KERNEL_OPTIONS}")
 if(MOFFT_FUSE_FIRST_TRANSPOSE)
   target_compile_definitions(mofft PRIVATE MOFFT_FUSE_FIRST_TRANSPOSE=1)
 endif()
@@ -329,6 +384,12 @@ if(MOFFT_BUILD_TESTS)
             ${Python3_EXECUTABLE} -m unittest discover
             -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_compiler.py")
 
+  add_test(NAME mofft_sme1_compiler_tests
+    COMMAND ${CMAKE_COMMAND} -E env
+            "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/compiler"
+            ${Python3_EXECUTABLE} -m unittest discover
+            -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_sme1_port.py")
+
   add_test(NAME mofft_portfolio_compiler_tests
     COMMAND ${CMAKE_COMMAND} -E env
             "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/compiler"
@@ -339,11 +400,18 @@ if(MOFFT_BUILD_TESTS)
     COMMAND ${Python3_EXECUTABLE} -m unittest discover
             -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_binary_workflow.py")
 
+  set(MOFFT_VALIDATE_ARGS)
+  if(MOFFT_SME1_PORT)
+    string(JOIN " " MOFFT_SME1_LDFLAGS_STR ${CMAKE_EXE_LINKER_FLAGS} ${MOFFT_SME1_LINK_FLAGS})
+    list(APPEND MOFFT_VALIDATE_ARGS --sme1 --cc "${CMAKE_C_COMPILER}"
+         --profile "${MOFFT_PROFILE}" --ldflags "${MOFFT_SME1_LDFLAGS_STR}")
+  endif()
   add_custom_target(mofft_validate_candidates
     COMMAND ${CMAKE_COMMAND} -E env
             "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/compiler"
             ${Python3_EXECUTABLE} -m mofft_compiler.validate
             --root "${CMAKE_CURRENT_SOURCE_DIR}"
+            ${MOFFT_VALIDATE_ARGS}
     DEPENDS
       compiler/mofft_compiler/validate.py
       compiler/mofft_compiler/emitter.py
@@ -355,7 +423,8 @@ if(MOFFT_BUILD_TESTS)
       COMMAND ${CMAKE_COMMAND} -E env
               "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/compiler"
               ${Python3_EXECUTABLE} -m mofft_compiler.validate
-              --root "${CMAKE_CURRENT_SOURCE_DIR}")
+              --root "${CMAKE_CURRENT_SOURCE_DIR}"
+              ${MOFFT_VALIDATE_ARGS})
   endif()
 endif()
 
@@ -366,8 +435,13 @@ if(MOFFT_BUILD_TOOLS)
   set_source_files_properties(tools/microbench.c PROPERTIES
     COMPILE_OPTIONS "-O3;-march=armv9.2-a+nosve")
   set_source_files_properties(tools/microkernels.S PROPERTIES
-    COMPILE_OPTIONS
-      "-march=armv9.2-a+sme+sme2+sme-f64f64;-mno-implicit-sme")
+    COMPILE_OPTIONS "${MOFFT_KERNEL_OPTIONS}")
+  if(MOFFT_SME1_PORT)
+    target_compile_definitions(mofft_microbench PRIVATE MOFFT_SME1_PORT=1)
+    if(MOFFT_SME1_LINK_FLAGS)
+      target_link_options(mofft_microbench PRIVATE ${MOFFT_SME1_LINK_FLAGS})
+    endif()
+  endif()
   target_link_libraries(mofft_microbench PRIVATE m)
 
   add_executable(mofft_benchmark tools/benchmark.cpp)
@@ -400,11 +474,21 @@ if(MOFFT_BUILD_TOOLS)
   target_compile_definitions(mofft_plan_search PRIVATE
     "MOFFT_MANIFEST_PATH=\"${MOFFT_GENERATED_DIR}/manifest.json\"")
 
+  set(MOFFT_OBJDUMP_ARGS)
+  if(MOFFT_SME1_PORT)
+    get_filename_component(MOFFT_COMPILER_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
+    find_program(MOFFT_OBJDUMP_TOOL NAMES llvm-objdump objdump
+                 HINTS "${MOFFT_COMPILER_DIR}")
+    if(MOFFT_OBJDUMP_TOOL)
+      list(APPEND MOFFT_OBJDUMP_ARGS --objdump "${MOFFT_OBJDUMP_TOOL}")
+    endif()
+  endif()
   add_custom_target(mofft_check_codegen
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_codegen.py"
             --archive "$<TARGET_FILE:mofft>"
             --microbench "$<TARGET_FILE:mofft_microbench>"
             --manifest "${MOFFT_GENERATED_DIR}/manifest.json"
+            ${MOFFT_OBJDUMP_ARGS}
     DEPENDS mofft mofft_microbench tools/check_codegen.py
     VERBATIM)
   if(MOFFT_BUILD_TESTS)
@@ -412,7 +496,8 @@ if(MOFFT_BUILD_TOOLS)
       COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_codegen.py"
               --archive "$<TARGET_FILE:mofft>"
               --microbench "$<TARGET_FILE:mofft_microbench>"
-              --manifest "${MOFFT_GENERATED_DIR}/manifest.json")
+              --manifest "${MOFFT_GENERATED_DIR}/manifest.json"
+              ${MOFFT_OBJDUMP_ARGS})
   endif()
 endif()
 
