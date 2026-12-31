@@ -125,8 +125,39 @@ static int check_fftw_style_helpers(void) {
     return 0;
   }
   mofft_plan_destroy_f64(plan64);
-  return fabsf(output32[0].real - 1.0f) <= 1e-5f &&
-         fabs(output64[0].real - 1.0) <= 1e-12;
+  if (fabsf(output32[0].real - 1.0f) > 1e-5f ||
+      fabs(output64[0].real - 1.0) > 1e-12)
+    return 0;
+
+  /* Verify 2D and 3D FFTW-style bound-array helpers on an impulse. */
+  mofft_complex_f32 in2d[8 * 12] = {{1.0f, 0.0f}};
+  mofft_complex_f32 out2d[8 * 12] = {{0.0f, 0.0f}};
+  mofft_plan_f32 *plan2d = mofft_plan_dft_2d_f32(
+      8, 12, in2d, out2d, MOFFT_FORWARD, MOFFT_FLAG_PRETUNED);
+  if (!plan2d || mofft_execute_plan_f32(plan2d) != MOFFT_SUCCESS) {
+    mofft_plan_destroy_f32(plan2d);
+    fprintf(stderr, "FFTW-style 2D helper failed\n");
+    return 0;
+  }
+  mofft_plan_destroy_f32(plan2d);
+  for (size_t i = 0; i < 8 * 12; ++i)
+    if (fabsf(out2d[i].real - 1.0f) > 1e-4f || fabsf(out2d[i].imag) > 1e-4f)
+      return 0;
+
+  mofft_complex_f64 in3d[4 * 6 * 8] = {{1.0, 0.0}};
+  mofft_complex_f64 out3d[4 * 6 * 8] = {{0.0, 0.0}};
+  mofft_plan_f64 *plan3d = mofft_plan_dft_3d_f64(
+      4, 6, 8, in3d, out3d, MOFFT_FORWARD, MOFFT_FLAG_PRETUNED);
+  if (!plan3d || mofft_execute_plan_f64(plan3d) != MOFFT_SUCCESS) {
+    mofft_plan_destroy_f64(plan3d);
+    fprintf(stderr, "FFTW-style 3D helper failed\n");
+    return 0;
+  }
+  mofft_plan_destroy_f64(plan3d);
+  for (size_t i = 0; i < 4 * 6 * 8; ++i)
+    if (fabs(out3d[i].real - 1.0) > 1e-11 || fabs(out3d[i].imag) > 1e-11)
+      return 0;
+  return 1;
 }
 
 int main(void) {

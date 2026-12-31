@@ -146,6 +146,35 @@ done:
   return failed;
 }
 
+static int smoke_nd(void) {
+  mofft_complex_f32 in2d[8 * 12] = {{1.0f, 0.0f}};
+  mofft_complex_f32 out2d[8 * 12] = {{0.0f, 0.0f}};
+  mofft_plan_f32 *p2d = mofft_plan_dft_2d_f32(
+      8, 12, in2d, out2d, MOFFT_FORWARD, MOFFT_FLAG_PRETUNED);
+  if (!p2d || mofft_execute_plan_f32(p2d) != MOFFT_SUCCESS) {
+    mofft_plan_destroy_f32(p2d);
+    return 1;
+  }
+  mofft_plan_destroy_f32(p2d);
+  for (size_t i = 0; i < 8 * 12; ++i)
+    if (fabsf(out2d[i].real - 1.0f) > 1e-4f || fabsf(out2d[i].imag) > 1e-4f)
+      return 1;
+
+  mofft_complex_f64 in3d[4 * 6 * 8] = {{1.0, 0.0}};
+  mofft_complex_f64 out3d[4 * 6 * 8] = {{0.0, 0.0}};
+  mofft_plan_f64 *p3d = mofft_plan_dft_3d_f64(
+      4, 6, 8, in3d, out3d, MOFFT_FORWARD, MOFFT_FLAG_PRETUNED);
+  if (!p3d || mofft_execute_plan_f64(p3d) != MOFFT_SUCCESS) {
+    mofft_plan_destroy_f64(p3d);
+    return 1;
+  }
+  mofft_plan_destroy_f64(p3d);
+  for (size_t i = 0; i < 4 * 6 * 8; ++i)
+    if (fabs(out3d[i].real - 1.0) > 1e-11 || fabs(out3d[i].imag) > 1e-11)
+      return 1;
+  return 0;
+}
+
 int main(void) {
   mofft_plan_f32 *probe = NULL;
   mofft_plan_diagnostics diagnostics = {0};
@@ -165,7 +194,11 @@ int main(void) {
   for (unsigned bank = 0; bank < diagnostics.kernel_bank_count; ++bank) {
     if (roundtrip_f32(bank) || roundtrip_f64(bank)) return 1;
   }
-  printf("FP32/FP64 roundtrip and recipe checks passed for %u kernel banks.\n",
+  if (smoke_nd()) {
+    fprintf(stderr, "2D/3D FFT smoke check failed\n");
+    return 1;
+  }
+  printf("FP32/FP64 1D/2D/3D roundtrip and recipe checks passed for %u kernel banks.\n",
          diagnostics.kernel_bank_count);
   return 0;
 }

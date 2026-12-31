@@ -5,6 +5,7 @@
 #include "mofft_kernel_portfolio.h"
 #endif
 #include <arm_sve.h>
+#include <arm_sme.h>
 
 #include <float.h>
 #include <errno.h>
@@ -28,6 +29,9 @@
 #define MOFFT_DEFAULT_TIMING_SAMPLES 5
 #define MOFFT_MAX_SEARCH_CANDIDATES 64
 #define MOFFT_MAX_TIMING_SAMPLES 31
+#define MOFFT_ND_PANEL_COLS 48
+#define MOFFT_ND_DIRECT_LIMIT 32768
+#define MOFFT_ND_MEASURE_MAX_BYTES ((size_t)(64ULL << 20))
 
 static const int k_radices[] = {64, 32, 16, 15, 14, 13, 12, 11, 10,
                                 9, 8, 7, 6, 5, 4, 3, 2};
@@ -63,6 +67,11 @@ struct mofft_plan_f32 {
   mofft_complex_f32 *bound_output;
   int has_bound_arrays;
   unsigned int kernel_bank;
+  size_t rank;
+  size_t dimensions[MOFFT_MAX_RANK];
+  struct mofft_plan_f32 *axis_plans[MOFFT_MAX_RANK];
+  int inner_axis_tiled;
+  int borrows_scratch;
 };
 
 struct mofft_plan_f64 {
@@ -83,6 +92,11 @@ struct mofft_plan_f64 {
   mofft_complex_f64 *bound_output;
   int has_bound_arrays;
   unsigned int kernel_bank;
+  size_t rank;
+  size_t dimensions[MOFFT_MAX_RANK];
+  struct mofft_plan_f64 *axis_plans[MOFFT_MAX_RANK];
+  int inner_axis_tiled;
+  int borrows_scratch;
 };
 
 static void *aligned_allocate(size_t alignment, size_t bytes) {
@@ -1060,6 +1074,8 @@ static mofft_status search_best_plan(
     diagnostics->precision_bits = precision_bits;
     diagnostics->direction = direction;
     diagnostics->placement = placement;
+    diagnostics->rank = 1;
+    diagnostics->dimensions[0] = length;
     copy_plan_diagnostics(diagnostics, selected[0].factors,
                          selected[0].depth,
                          selected[0].blocked_transpose_mask,
@@ -1164,12 +1180,15 @@ static void fill_twiddles_f64(mofft_plan_f64 *plan) {
   }
 }
 
-static mofft_status finish_plan_f32(mofft_plan_f32 *plan,
-                                    mofft_plan_f32 **out) {
+static mofft_status finish_plan_internal_f32(mofft_plan_f32 *plan,
+                                             int allocate_scratch,
+                                             mofft_plan_f32 **out) {
   if (plan->length > SIZE_MAX / (size_t)plan->depth) {
     free(plan);
     return MOFFT_ALLOCATION_FAILURE;
   }
+  plan->rank = 1;
+  plan->dimensions[0] = plan->length;
   size_t twiddle_count = 0;
   for (int i = 0; i < plan->depth - 1; ++i) {
     plan->offsets[i] = twiddle_count;
@@ -1185,10 +1204,11 @@ static mofft_status finish_plan_f32(mofft_plan_f32 *plan,
     }
     twiddle_count += stage_count;
   }
-  const size_t scratch_count = plan->workspace_count != 0
-      ? plan->workspace_count
-      : (plan->depth == 1 && plan->placement == MOFFT_IN_PLACE
-             ? plan->length : 0);
+  const size_t scratch_count = !allocate_scratch ? 0
+      : (plan->workspace_count != 0
+             ? plan->workspace_count
+             : (plan->depth == 1 && plan->placement == MOFFT_IN_PLACE
+                    ? plan->length : 0));
   if (scratch_count > SIZE_MAX / sizeof(*plan->scratch)) {
     free(plan); return MOFFT_ALLOCATION_FAILURE;
   }
@@ -1209,12 +1229,20 @@ static mofft_status finish_plan_f32(mofft_plan_f32 *plan,
   return MOFFT_SUCCESS;
 }
 
-static mofft_status finish_plan_f64(mofft_plan_f64 *plan,
-                                    mofft_plan_f64 **out) {
+static mofft_status finish_plan_f32(mofft_plan_f32 *plan,
+                                    mofft_plan_f32 **out) {
+  return finish_plan_internal_f32(plan, 1, out);
+}
+
+static mofft_status finish_plan_internal_f64(mofft_plan_f64 *plan,
+                                             int allocate_scratch,
+                                             mofft_plan_f64 **out) {
   if (plan->length > SIZE_MAX / (size_t)plan->depth) {
     free(plan);
     return MOFFT_ALLOCATION_FAILURE;
   }
+  plan->rank = 1;
+  plan->dimensions[0] = plan->length;
   size_t twiddle_count = 0;
   for (int i = 0; i < plan->depth - 1; ++i) {
     plan->offsets[i] = twiddle_count;
@@ -1230,10 +1258,11 @@ static mofft_status finish_plan_f64(mofft_plan_f64 *plan,
     }
     twiddle_count += stage_count;
   }
-  const size_t scratch_count = plan->workspace_count != 0
-      ? plan->workspace_count
-      : (plan->depth == 1 && plan->placement == MOFFT_IN_PLACE
-             ? plan->length : 0);
+  const size_t scratch_count = !allocate_scratch ? 0
+      : (plan->workspace_count != 0
+             ? plan->workspace_count
+             : (plan->depth == 1 && plan->placement == MOFFT_IN_PLACE
+                    ? plan->length : 0));
   if (scratch_count > SIZE_MAX / sizeof(*plan->scratch)) {
     free(plan); return MOFFT_ALLOCATION_FAILURE;
   }
@@ -1252,6 +1281,11 @@ static mofft_status finish_plan_f64(mofft_plan_f64 *plan,
   fill_twiddles_f64(plan);
   *out = plan;
   return MOFFT_SUCCESS;
+}
+
+static mofft_status finish_plan_f64(mofft_plan_f64 *plan,
+                                    mofft_plan_f64 **out) {
+  return finish_plan_internal_f64(plan, 1, out);
 }
 
 mofft_status mofft_plan_create_f32(mofft_plan_f32 **out, size_t length,
@@ -1346,6 +1380,8 @@ mofft_status mofft_plan_create_with_options_f32(
     diagnostics->precision_bits = 32;
     diagnostics->direction = direction;
     diagnostics->placement = placement;
+    diagnostics->rank = 1;
+    diagnostics->dimensions[0] = length;
     copy_plan_diagnostics(diagnostics, (*out)->factors, (*out)->depth,
                           (*out)->blocked_transpose_mask,
                           (*out)->direct_input, (*out)->stage_layout,
@@ -1397,6 +1433,8 @@ mofft_status mofft_plan_create_with_options_f64(
     diagnostics->precision_bits = 64;
     diagnostics->direction = direction;
     diagnostics->placement = placement;
+    diagnostics->rank = 1;
+    diagnostics->dimensions[0] = length;
     copy_plan_diagnostics(diagnostics, (*out)->factors, (*out)->depth,
                           (*out)->blocked_transpose_mask,
                           (*out)->direct_input, (*out)->stage_layout,
@@ -1525,6 +1563,15 @@ mofft_status mofft_plan_set_transpose_strategy_f32(
   if (!plan || (strategy != MOFFT_TRANSPOSE_LINEAR &&
                 strategy != MOFFT_TRANSPOSE_BLOCKED))
     return MOFFT_INVALID_ARGUMENT;
+  if (plan->rank > 1) {
+    for (size_t a = 0; a < plan->rank; ++a)
+      if (plan->axis_plans[a]) {
+        const mofft_status st = mofft_plan_set_transpose_strategy_f32(
+            plan->axis_plans[a], strategy);
+        if (st != MOFFT_SUCCESS) return st;
+      }
+    return MOFFT_SUCCESS;
+  }
   plan->blocked_transpose_mask = strategy == MOFFT_TRANSPOSE_BLOCKED
       ? (plan->depth <= 1 ? 0 : (UINT64_C(1) << (plan->depth - 1)) - 1) : 0;
   return MOFFT_SUCCESS;
@@ -1535,6 +1582,15 @@ mofft_status mofft_plan_set_transpose_strategy_f64(
   if (!plan || (strategy != MOFFT_TRANSPOSE_LINEAR &&
                 strategy != MOFFT_TRANSPOSE_BLOCKED))
     return MOFFT_INVALID_ARGUMENT;
+  if (plan->rank > 1) {
+    for (size_t a = 0; a < plan->rank; ++a)
+      if (plan->axis_plans[a]) {
+        const mofft_status st = mofft_plan_set_transpose_strategy_f64(
+            plan->axis_plans[a], strategy);
+        if (st != MOFFT_SUCCESS) return st;
+      }
+    return MOFFT_SUCCESS;
+  }
   plan->blocked_transpose_mask = strategy == MOFFT_TRANSPOSE_BLOCKED
       ? (plan->depth <= 1 ? 0 : (UINT64_C(1) << (plan->depth - 1)) - 1) : 0;
   return MOFFT_SUCCESS;
@@ -1542,7 +1598,7 @@ mofft_status mofft_plan_set_transpose_strategy_f64(
 
 mofft_status mofft_plan_set_blocked_transpose_mask_f32(
     mofft_plan_f32 *plan, uint64_t blocked_levels) {
-  if (!plan) return MOFFT_INVALID_ARGUMENT;
+  if (!plan || plan->rank > 1) return MOFFT_INVALID_ARGUMENT;
   const int transpose_count = plan->depth > 1 ? plan->depth - 1 : 0;
   if (transpose_count < 64 && blocked_levels >> transpose_count)
     return MOFFT_INVALID_ARGUMENT;
@@ -1552,7 +1608,7 @@ mofft_status mofft_plan_set_blocked_transpose_mask_f32(
 
 mofft_status mofft_plan_set_blocked_transpose_mask_f64(
     mofft_plan_f64 *plan, uint64_t blocked_levels) {
-  if (!plan) return MOFFT_INVALID_ARGUMENT;
+  if (!plan || plan->rank > 1) return MOFFT_INVALID_ARGUMENT;
   const int transpose_count = plan->depth > 1 ? plan->depth - 1 : 0;
   if (transpose_count < 64 && blocked_levels >> transpose_count)
     return MOFFT_INVALID_ARGUMENT;
@@ -1564,6 +1620,10 @@ mofft_status mofft_plan_set_direct_input_f32(mofft_plan_f32 *plan,
                                               int enabled) {
   if (!plan || (enabled != 0 && enabled != 1)) return MOFFT_INVALID_ARGUMENT;
   plan->direct_input = enabled;
+  if (plan->rank > 1) {
+    for (size_t a = 0; a < plan->rank; ++a)
+      if (plan->axis_plans[a]) plan->axis_plans[a]->direct_input = enabled;
+  }
   return MOFFT_SUCCESS;
 }
 
@@ -1571,13 +1631,18 @@ mofft_status mofft_plan_set_direct_input_f64(mofft_plan_f64 *plan,
                                               int enabled) {
   if (!plan || (enabled != 0 && enabled != 1)) return MOFFT_INVALID_ARGUMENT;
   plan->direct_input = enabled;
+  if (plan->rank > 1) {
+    for (size_t a = 0; a < plan->rank; ++a)
+      if (plan->axis_plans[a]) plan->axis_plans[a]->direct_input = enabled;
+  }
   return MOFFT_SUCCESS;
 }
 
 mofft_status mofft_plan_set_stage_layout_f32(mofft_plan_f32 *plan,
                                               mofft_stage_layout layout) {
-  if (!plan || (layout != MOFFT_STAGE_LAYOUT_TRANSPOSE &&
-                layout != MOFFT_STAGE_LAYOUT_SECTION))
+  if (!plan || plan->rank > 1 ||
+      (layout != MOFFT_STAGE_LAYOUT_TRANSPOSE &&
+       layout != MOFFT_STAGE_LAYOUT_SECTION))
     return MOFFT_INVALID_ARGUMENT;
   plan->stage_layout = layout;
   return MOFFT_SUCCESS;
@@ -1585,8 +1650,9 @@ mofft_status mofft_plan_set_stage_layout_f32(mofft_plan_f32 *plan,
 
 mofft_status mofft_plan_set_stage_layout_f64(mofft_plan_f64 *plan,
                                               mofft_stage_layout layout) {
-  if (!plan || (layout != MOFFT_STAGE_LAYOUT_TRANSPOSE &&
-                layout != MOFFT_STAGE_LAYOUT_SECTION))
+  if (!plan || plan->rank > 1 ||
+      (layout != MOFFT_STAGE_LAYOUT_TRANSPOSE &&
+       layout != MOFFT_STAGE_LAYOUT_SECTION))
     return MOFFT_INVALID_ARGUMENT;
   plan->stage_layout = layout;
   return MOFFT_SUCCESS;
@@ -1597,6 +1663,10 @@ mofft_status mofft_plan_set_kernel_bank_f32(mofft_plan_f32 *plan,
   if (!plan || bank >= mofft_kernel_bank_count())
     return MOFFT_INVALID_ARGUMENT;
   plan->kernel_bank = bank;
+  if (plan->rank > 1) {
+    for (size_t a = 0; a < plan->rank; ++a)
+      if (plan->axis_plans[a]) plan->axis_plans[a]->kernel_bank = bank;
+  }
   return MOFFT_SUCCESS;
 }
 
@@ -1605,6 +1675,10 @@ mofft_status mofft_plan_set_kernel_bank_f64(mofft_plan_f64 *plan,
   if (!plan || bank >= mofft_kernel_bank_count())
     return MOFFT_INVALID_ARGUMENT;
   plan->kernel_bank = bank;
+  if (plan->rank > 1) {
+    for (size_t a = 0; a < plan->rank; ++a)
+      if (plan->axis_plans[a]) plan->axis_plans[a]->kernel_bank = bank;
+  }
   return MOFFT_SUCCESS;
 }
 
@@ -1622,11 +1696,1069 @@ mofft_status mofft_plan_get_kernel_bank_f64(const mofft_plan_f64 *plan,
   return MOFFT_SUCCESS;
 }
 
+typedef struct {
+  int depth;
+  int factors[MOFFT_MAX_DEPTH];
+  unsigned int kernel_bank;
+  uint64_t blocked_transpose_mask;
+  int direct_input;
+  mofft_stage_layout stage_layout;
+} mofft_nd_axis_spec;
+
+typedef struct {
+  size_t rank;
+  size_t dimensions[MOFFT_MAX_RANK];
+  int inner_axis_tiled;
+  mofft_nd_axis_spec axes[MOFFT_MAX_RANK];
+  double median_seconds;
+  void *plan;
+} mofft_nd_candidate;
+
+static mofft_status validate_nd_dimensions(size_t rank, const size_t *lengths,
+                                           size_t complex_bytes,
+                                           size_t *total_length) {
+  if (rank == 0 || rank > MOFFT_MAX_RANK || !lengths || !total_length)
+    return MOFFT_INVALID_ARGUMENT;
+  size_t total = 1;
+  for (size_t a = 0; a < rank; ++a) {
+    if (lengths[a] == 0) return MOFFT_INVALID_ARGUMENT;
+    total = saturating_multiply_size(total, lengths[a]);
+    if (total == SIZE_MAX || total > SIZE_MAX / complex_bytes)
+      return MOFFT_ALLOCATION_FAILURE;
+  }
+  *total_length = total;
+  return MOFFT_SUCCESS;
+}
+
+static void nd_axis_outer_inner(size_t rank, const size_t *dims, size_t axis,
+                                size_t *outer_count, size_t *inner_count) {
+  size_t outer = 1, inner = 1;
+  for (size_t i = 0; i < axis; ++i) outer *= dims[i];
+  for (size_t i = axis + 1; i < rank; ++i) inner *= dims[i];
+  *outer_count = outer;
+  *inner_count = inner;
+}
+
+static size_t nd_axis_scratch_required(size_t n, int depth, size_t outer_count,
+                                       size_t inner_count,
+                                       int inner_axis_tiled) {
+  if (n < 2) return 0;
+  if (inner_count == 1) {
+    if (inner_axis_tiled && outer_count > 1) {
+      const size_t t_max = outer_count < MOFFT_ND_PANEL_COLS
+                               ? outer_count : MOFFT_ND_PANEL_COLS;
+      return saturating_multiply_size(saturating_multiply_size(n, t_max), 2);
+    }
+    return depth == 1 ? n : saturating_multiply_size(n, 2);
+  }
+#ifdef MOFFT_BROADCAST_REPEATED_TWIDDLES
+  if (depth == 1) {
+    const size_t b_max = inner_count < MOFFT_ND_PANEL_COLS
+                             ? inner_count : MOFFT_ND_PANEL_COLS;
+    return saturating_multiply_size(n, b_max);
+  }
+  const size_t slab = saturating_multiply_size(n, inner_count);
+  if (slab <= MOFFT_ND_DIRECT_LIMIT)
+    return saturating_multiply_size(slab, 2);
+  return saturating_multiply_size(
+      saturating_multiply_size(n, MOFFT_ND_PANEL_COLS), 2);
+#else
+  const size_t b_max = inner_count < MOFFT_ND_PANEL_COLS
+                           ? inner_count : MOFFT_ND_PANEL_COLS;
+  return saturating_add_size(saturating_multiply_size(n, b_max),
+                             saturating_multiply_size(n, 2));
+#endif
+}
+
+static double estimate_batched_stage_cost(int radix, int precision_bits,
+                                          int first_stage, size_t axis_length,
+                                          size_t stage_length,
+                                          size_t batch_width) {
+  if (radix < 2 || (precision_bits != 32 && precision_bits != 64) ||
+      axis_length == 0 || stage_length == 0 || stage_length > axis_length ||
+      axis_length % (size_t)radix != 0 || batch_width == 0)
+    return DBL_MAX;
+  const size_t lanes = precision_bits == 32 ? 16 : 8;
+  const size_t complex_bytes = precision_bits == 32 ? 8 : 16;
+  const size_t independent =
+      saturating_multiply_size(axis_length / (size_t)radix, batch_width);
+  const double batches = (double)((independent + lanes - 1) / lanes);
+  const double kernel_cost =
+      mofft_generated_radix_cost_stage(radix, precision_bits, first_stage != 0) *
+      batches;
+  const size_t panel_bytes = saturating_multiply_size(
+      saturating_multiply_size(axis_length, batch_width), complex_bytes);
+  const size_t twiddle_bytes =
+      first_stage ? 0 : saturating_multiply_size(stage_length, complex_bytes);
+  const size_t working_set = saturating_add_size(
+      saturating_multiply_size(panel_bytes, 2), twiddle_bytes);
+  const double mem_cost = mofft_generated_memory_cost(
+      working_set, saturating_add_size(panel_bytes, twiddle_bytes), panel_bytes);
+  return kernel_cost > mem_cost ? kernel_cost : mem_cost;
+}
+
+static double choose_batched_factorization(size_t n, size_t axis_length,
+                                           size_t batch_width,
+                                           int precision_bits, double *memo,
+                                           int *choice) {
+  if (n == 1) return 0.0;
+  if (memo[n] >= 0.0) return memo[n];
+  const size_t complex_bytes = precision_bits == 32 ? 8 : 16;
+  const size_t panel_bytes = saturating_multiply_size(
+      saturating_multiply_size(axis_length, batch_width), complex_bytes);
+  const double multi_stage_overhead =
+      (n == axis_length && batch_width > 1)
+          ? mofft_generated_memory_cost(
+                saturating_multiply_size(panel_bytes, 2), panel_bytes,
+                panel_bytes)
+          : 0.0;
+  double best = DBL_MAX;
+  int best_radix = 0;
+  for (size_t i = 0; i < sizeof(k_radices) / sizeof(k_radices[0]); ++i) {
+    const int radix = k_radices[i];
+    if (n % (size_t)radix != 0) continue;
+    const size_t remainder = n / (size_t)radix;
+    const double suffix = choose_batched_factorization(
+        remainder, axis_length, batch_width, precision_bits, memo, choice);
+    if (suffix == DBL_MAX) continue;
+    double score = estimate_batched_stage_cost(
+                       radix, precision_bits, remainder == 1, axis_length, n,
+                       batch_width) +
+                   suffix;
+    if (n == axis_length && remainder > 1) score += multi_stage_overhead;
+    if (score < best) {
+      best = score;
+      best_radix = radix;
+    }
+  }
+  memo[n] = best;
+  choice[n] = best_radix;
+  return best;
+}
+
+static mofft_status make_nd_axis_factors(size_t length, size_t batch_width,
+                                         int precision_bits,
+                                         mofft_nd_axis_spec *spec,
+                                         double *out_cost) {
+  if (length < 2 || length > SIZE_MAX / sizeof(double) || batch_width == 0 ||
+      !spec)
+    return MOFFT_UNSUPPORTED_SIZE;
+  memset(spec, 0, sizeof(*spec));
+  spec->stage_layout = MOFFT_STAGE_LAYOUT_TRANSPOSE;
+  spec->direct_input =
+#ifdef MOFFT_BROADCAST_REPEATED_TWIDDLES
+      1;
+#else
+      0;
+#endif
+  unsigned int wisdom_bank = 0;
+  const int wisdom_state = exact_wisdom_lookup(length, precision_bits, &wisdom_bank);
+  if (wisdom_state < 0) return MOFFT_WISDOM_NOT_FOUND;
+  if (wisdom_state > 0) spec->kernel_bank = wisdom_bank;
+
+  if (batch_width == 1 && wisdom_state > 0) {
+    int wisdom[MOFFT_MAX_DEPTH];
+    uint64_t wmask = 0;
+    int wdirect = spec->direct_input;
+    int wlayout = MOFFT_STAGE_LAYOUT_TRANSPOSE;
+    unsigned int wbank = 0;
+    const size_t wcount = mofft_generated_wisdom_lookup(
+        length, precision_bits, wisdom, MOFFT_MAX_DEPTH, &wmask, &wdirect,
+        &wlayout, &wbank);
+    if (wcount > 0 && wbank < mofft_kernel_bank_count()) {
+      spec->depth = (int)wcount;
+      memcpy(spec->factors, wisdom, wcount * sizeof(wisdom[0]));
+      spec->kernel_bank = wbank;
+      spec->blocked_transpose_mask = wmask;
+      spec->direct_input = wdirect;
+      spec->stage_layout = (mofft_stage_layout)wlayout;
+      if (out_cost) {
+        double c = mofft_estimated_plan_cost_with_layout(
+            length, precision_bits, spec->factors, (size_t)spec->depth,
+            spec->blocked_transpose_mask, spec->direct_input,
+            spec->stage_layout);
+        *out_cost = c;
+      }
+      return MOFFT_SUCCESS;
+    }
+  }
+
+  double *memo = (double *)malloc((length + 1) * sizeof(double));
+  int *choice = (int *)calloc(length + 1, sizeof(int));
+  if (!memo || !choice) {
+    free(memo); free(choice);
+    return MOFFT_ALLOCATION_FAILURE;
+  }
+  for (size_t i = 0; i <= length; ++i) memo[i] = -1.0;
+  memo[1] = 0.0;
+  const double score = choose_batched_factorization(
+      length, length, batch_width, precision_bits, memo, choice);
+  if (score == DBL_MAX || choice[length] == 0) {
+    free(memo); free(choice);
+    return MOFFT_UNSUPPORTED_SIZE;
+  }
+  size_t n = length;
+  int d = 0;
+  while (n > 1 && d < MOFFT_MAX_DEPTH) {
+    const int radix = choice[n];
+    if (radix == 0 || n % (size_t)radix != 0) break;
+    spec->factors[d++] = radix;
+    n /= (size_t)radix;
+  }
+  free(memo); free(choice);
+  if (n != 1 || d == 0) return MOFFT_UNSUPPORTED_SIZE;
+  spec->depth = d;
+  spec->blocked_transpose_mask =
+      d <= 1 ? 0 : (UINT64_C(1) << (d - 1)) - UINT64_C(1);
+  if (out_cost) *out_cost = score;
+  return MOFFT_SUCCESS;
+}
+
+static int nd_broadcast_enabled(void) {
+#ifdef MOFFT_BROADCAST_REPEATED_TWIDDLES
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+static int nd_default_inner_tiled(size_t rank, const size_t *dims,
+                                  const int *axis_first_radices,
+                                  int precision_bits) {
+#ifdef MOFFT_BROADCAST_REPEATED_TWIDDLES
+  const size_t lanes = precision_bits == 32 ? 16 : 8;
+  for (size_t a = 0; a < rank; ++a) {
+    if (dims[a] < 2) continue;
+    size_t outer = 1, inner = 1;
+    nd_axis_outer_inner(rank, dims, a, &outer, &inner);
+    if (inner == 1) {
+      const int first_radix = axis_first_radices[a];
+      if (first_radix <= 0) return 0;
+      const size_t first_batch = dims[a] / (size_t)first_radix;
+      return (outer > 1 && first_batch < lanes) ? 1 : 0;
+    }
+  }
+#else
+  (void)rank; (void)dims; (void)axis_first_radices; (void)precision_bits;
+#endif
+  return 0;
+}
+
+#define MOFFT_DEFINE_ND_BUILDERS(SUFFIX, PLAN_TYPE, COMPLEX_TYPE, PRECISION)   \
+  static mofft_status create_axis_subplan_from_spec_##SUFFIX(                  \
+      PLAN_TYPE **out, size_t length, mofft_direction direction,               \
+      mofft_placement placement, const mofft_nd_axis_spec *spec) {             \
+    *out = NULL;                                                               \
+    PLAN_TYPE *sub = (PLAN_TYPE *)calloc(1, sizeof(*sub));                     \
+    if (!sub) return MOFFT_ALLOCATION_FAILURE;                                 \
+    sub->length = length;                                                      \
+    sub->direction = direction;                                                \
+    sub->placement = placement;                                                \
+    sub->blocked_transpose_mask = spec->blocked_transpose_mask;                \
+    sub->direct_input = spec->direct_input;                                    \
+    sub->stage_layout = spec->stage_layout;                                    \
+    sub->kernel_bank = spec->kernel_bank;                                      \
+    mofft_status st = set_specific_factors(                                    \
+        length, spec->factors, (size_t)spec->depth, sub->factors,              \
+        sub->level_lengths, &sub->depth, &sub->workspace_count);               \
+    if (st != MOFFT_SUCCESS) { free(sub); return st; }                         \
+    return finish_plan_internal_##SUFFIX(sub, 0, out);                         \
+  }                                                                            \
+  static mofft_status finalize_nd_plan_##SUFFIX(                               \
+      PLAN_TYPE *plan, int inner_axis_tiled, PLAN_TYPE **out) {                \
+    plan->inner_axis_tiled = inner_axis_tiled;                                 \
+    size_t max_scratch = 0;                                                    \
+    unsigned int first_bank = 0;                                               \
+    int have_bank = 0;                                                         \
+    for (size_t a = 0; a < plan->rank; ++a) {                                  \
+      PLAN_TYPE *sub = plan->axis_plans[a];                                    \
+      if (!sub) continue;                                                      \
+      if (!have_bank) { first_bank = sub->kernel_bank; have_bank = 1; }        \
+      size_t outer = 1, inner = 1;                                             \
+      nd_axis_outer_inner(plan->rank, plan->dimensions, a, &outer, &inner);    \
+      const size_t need = nd_axis_scratch_required(                            \
+          sub->length, sub->depth, outer, inner, inner_axis_tiled);            \
+      if (need == SIZE_MAX || need > SIZE_MAX / sizeof(COMPLEX_TYPE)) {        \
+        mofft_plan_destroy_##SUFFIX(plan);                                     \
+        return MOFFT_ALLOCATION_FAILURE;                                       \
+      }                                                                        \
+      if (need > max_scratch) max_scratch = need;                              \
+    }                                                                          \
+    plan->kernel_bank = first_bank;                                            \
+    plan->workspace_count = max_scratch;                                       \
+    plan->scratch = max_scratch == 0 ? NULL : aligned_allocate(                \
+        64, max_scratch * sizeof(COMPLEX_TYPE));                               \
+    if (max_scratch != 0 && !plan->scratch) {                                  \
+      mofft_plan_destroy_##SUFFIX(plan);                                       \
+      return MOFFT_ALLOCATION_FAILURE;                                         \
+    }                                                                          \
+    for (size_t a = 0; a < plan->rank; ++a) {                                  \
+      if (plan->axis_plans[a]) {                                               \
+        plan->axis_plans[a]->scratch = plan->scratch;                          \
+        plan->axis_plans[a]->borrows_scratch = 1;                              \
+      }                                                                        \
+    }                                                                          \
+    *out = plan;                                                               \
+    return MOFFT_SUCCESS;                                                      \
+  }                                                                            \
+  static mofft_status create_nd_plan_from_specs_##SUFFIX(                      \
+      PLAN_TYPE **out, size_t rank, const size_t *lengths,                     \
+      mofft_direction direction, mofft_placement placement,                    \
+      const mofft_nd_axis_spec *specs, int inner_axis_tiled) {                 \
+    *out = NULL;                                                               \
+    size_t total = 0;                                                          \
+    mofft_status st = validate_nd_dimensions(                                  \
+        rank, lengths, sizeof(COMPLEX_TYPE), &total);                          \
+    if (st != MOFFT_SUCCESS) return st;                                        \
+    PLAN_TYPE *plan = (PLAN_TYPE *)calloc(1, sizeof(*plan));                   \
+    if (!plan) return MOFFT_ALLOCATION_FAILURE;                                \
+    plan->length = total;                                                      \
+    plan->direction = direction;                                               \
+    plan->placement = placement;                                               \
+    plan->rank = rank;                                                         \
+    memcpy(plan->dimensions, lengths, rank * sizeof(lengths[0]));              \
+    for (size_t a = 0; a < rank; ++a) {                                        \
+      if (lengths[a] < 2) continue;                                            \
+      st = create_axis_subplan_from_spec_##SUFFIX(                             \
+          &plan->axis_plans[a], lengths[a], direction, placement, &specs[a]);  \
+      if (st != MOFFT_SUCCESS) {                                               \
+        mofft_plan_destroy_##SUFFIX(plan);                                     \
+        return st;                                                             \
+      }                                                                        \
+    }                                                                          \
+    return finalize_nd_plan_##SUFFIX(plan, inner_axis_tiled, out);             \
+  }                                                                            \
+  static void fill_nd_diagnostics_##SUFFIX(                                    \
+      mofft_plan_diagnostics *diagnostics, const PLAN_TYPE *plan,              \
+      int used_wisdom, int used_model_fallback, int measured,                  \
+      size_t candidates_measured, double planning_seconds,                     \
+      double selected_median_seconds) {                                        \
+    if (!diagnostics || !plan) return;                                         \
+    diagnostics->measured = measured;                                          \
+    diagnostics->used_wisdom = used_wisdom;                                    \
+    diagnostics->used_model_fallback = used_model_fallback;                    \
+    diagnostics->candidates_measured = candidates_measured;                    \
+    diagnostics->planning_seconds = planning_seconds;                          \
+    diagnostics->selected_median_seconds = selected_median_seconds;            \
+    diagnostics->length = plan->length;                                        \
+    diagnostics->precision_bits = PRECISION;                                   \
+    diagnostics->direction = (mofft_direction)plan->direction;                 \
+    diagnostics->placement = plan->placement;                                  \
+    diagnostics->rank = plan->rank;                                            \
+    memcpy(diagnostics->dimensions, plan->dimensions,                          \
+           plan->rank * sizeof(plan->dimensions[0]));                          \
+    diagnostics->kernel_bank = plan->kernel_bank;                              \
+    diagnostics->kernel_bank_count = mofft_kernel_bank_count();                \
+    size_t rpos = 0;                                                           \
+    int have_meta = 0;                                                         \
+    for (size_t a = 0; a < plan->rank; ++a) {                                  \
+      const PLAN_TYPE *sub = plan->axis_plans[a];                              \
+      if (!sub) continue;                                                      \
+      if (!have_meta) {                                                        \
+        diagnostics->blocked_transpose_mask = sub->blocked_transpose_mask;     \
+        diagnostics->direct_input = sub->direct_input;                         \
+        diagnostics->stage_layout = sub->stage_layout;                         \
+        have_meta = 1;                                                         \
+      }                                                                        \
+      for (int i = 0; i < sub->depth && rpos < MOFFT_MAX_PLAN_DEPTH; ++i)      \
+        diagnostics->radices[rpos++] = sub->factors[i];                        \
+    }                                                                          \
+    diagnostics->radix_count = rpos;                                           \
+  }
+
+MOFFT_DEFINE_ND_BUILDERS(f32, mofft_plan_f32, mofft_complex_f32, 32)
+MOFFT_DEFINE_ND_BUILDERS(f64, mofft_plan_f64, mofft_complex_f64, 64)
+#undef MOFFT_DEFINE_ND_BUILDERS
+
+static double batched_factor_path_cost(size_t axis_length, size_t batch_width,
+                                       int precision_bits, const int *factors,
+                                       size_t depth) {
+  if (depth == 0 || axis_length < 2 || batch_width == 0) return DBL_MAX;
+  size_t n = axis_length;
+  double total = 0.0;
+  for (size_t level = 0; level < depth; ++level) {
+    const int radix = factors[level];
+    if (radix < 2 || n % (size_t)radix != 0) return DBL_MAX;
+    const size_t remainder = n / (size_t)radix;
+    total += estimate_batched_stage_cost(radix, precision_bits, remainder == 1,
+                                         axis_length, n, batch_width);
+    n = remainder;
+  }
+  if (n != 1) return DBL_MAX;
+  if (depth > 1 && batch_width > 1) {
+    const size_t complex_bytes = precision_bits == 32 ? 8 : 16;
+    const size_t panel_bytes = saturating_multiply_size(
+        saturating_multiply_size(axis_length, batch_width), complex_bytes);
+    total += mofft_generated_memory_cost(
+        saturating_multiply_size(panel_bytes, 2), panel_bytes, panel_bytes);
+  }
+  return total;
+}
+
+static int factor_path_qsort_compare(const void *left, const void *right) {
+  return factor_path_compare((const mofft_factor_path *)left,
+                             (const mofft_factor_path *)right);
+}
+
+static int nd_candidate_same(const mofft_nd_candidate *a,
+                             const mofft_nd_candidate *b) {
+  if (a->rank != b->rank || a->inner_axis_tiled != b->inner_axis_tiled)
+    return 0;
+  for (size_t i = 0; i < a->rank; ++i) {
+    if (a->dimensions[i] != b->dimensions[i]) return 0;
+    if (a->dimensions[i] < 2) continue;
+    const mofft_nd_axis_spec *sa = &a->axes[i], *sb = &b->axes[i];
+    if (sa->depth != sb->depth || sa->kernel_bank != sb->kernel_bank ||
+        sa->blocked_transpose_mask != sb->blocked_transpose_mask ||
+        sa->direct_input != sb->direct_input ||
+        sa->stage_layout != sb->stage_layout ||
+        memcmp(sa->factors, sb->factors,
+               (size_t)sa->depth * sizeof(sa->factors[0])) != 0)
+      return 0;
+  }
+  return 1;
+}
+
+static int nd_candidate_time_compare(const void *left, const void *right) {
+  const mofft_nd_candidate *a = (const mofft_nd_candidate *)left;
+  const mofft_nd_candidate *b = (const mofft_nd_candidate *)right;
+  if (a->median_seconds < b->median_seconds) return -1;
+  if (a->median_seconds > b->median_seconds) return 1;
+  return 0;
+}
+
+static mofft_status create_nd_candidate_plan(mofft_nd_candidate *cand,
+                                             mofft_direction direction,
+                                             mofft_placement placement,
+                                             int precision_bits) {
+  if (precision_bits == 32) {
+    mofft_plan_f32 *p = NULL;
+    mofft_status st = create_nd_plan_from_specs_f32(
+        &p, cand->rank, cand->dimensions, direction, placement, cand->axes,
+        cand->inner_axis_tiled);
+    if (st == MOFFT_SUCCESS) cand->plan = p;
+    return st;
+  }
+  mofft_plan_f64 *p = NULL;
+  mofft_status st = create_nd_plan_from_specs_f64(
+      &p, cand->rank, cand->dimensions, direction, placement, cand->axes,
+      cand->inner_axis_tiled);
+  if (st == MOFFT_SUCCESS) cand->plan = p;
+  return st;
+}
+
+static void destroy_nd_candidate_plan(mofft_nd_candidate *cand,
+                                      int precision_bits) {
+  if (!cand || !cand->plan) return;
+  if (precision_bits == 32)
+    mofft_plan_destroy_f32((mofft_plan_f32 *)cand->plan);
+  else
+    mofft_plan_destroy_f64((mofft_plan_f64 *)cand->plan);
+  cand->plan = NULL;
+}
+
+static void add_nd_candidate(mofft_nd_candidate *pool, size_t *count,
+                             size_t capacity, const mofft_nd_candidate *cand) {
+  if (*count >= capacity) return;
+  for (size_t i = 0; i < *count; ++i)
+    if (nd_candidate_same(&pool[i], cand)) return;
+  pool[(*count)++] = *cand;
+}
+
+static mofft_status search_best_nd_plan(
+    void **out_plan, size_t rank, const size_t *lengths,
+    mofft_direction direction, mofft_placement placement, int precision_bits,
+    const mofft_plan_options *options, mofft_plan_diagnostics *diagnostics) {
+  const size_t complex_bytes = precision_bits == 32
+      ? sizeof(mofft_complex_f32) : sizeof(mofft_complex_f64);
+  size_t total_length = 0;
+  mofft_status status = validate_nd_dimensions(
+      rank, lengths, complex_bytes, &total_length);
+  if (status != MOFFT_SUCCESS) return status;
+
+  /* Trivial all-1 shape needs no measurement. */
+  if (total_length == 1) {
+    mofft_nd_axis_spec empty_specs[MOFFT_MAX_RANK];
+    memset(empty_specs, 0, sizeof(empty_specs));
+    if (precision_bits == 32) {
+      mofft_plan_f32 *p = NULL;
+      status = create_nd_plan_from_specs_f32(
+          &p, rank, lengths, direction, placement, empty_specs, 0);
+      if (status == MOFFT_SUCCESS) {
+        *out_plan = p;
+        fill_nd_diagnostics_f32(diagnostics, p, 1, 0, 0, 0, 0.0, 0.0);
+      }
+      return status;
+    }
+    mofft_plan_f64 *p = NULL;
+    status = create_nd_plan_from_specs_f64(
+        &p, rank, lengths, direction, placement, empty_specs, 0);
+    if (status == MOFFT_SUCCESS) {
+      *out_plan = p;
+      fill_nd_diagnostics_f64(diagnostics, p, 1, 0, 0, 0, 0.0, 0.0);
+    }
+    return status;
+  }
+
+  /* For tensors larger than 64 MB, measure each distinct axis length in O(N_a)
+   * memory rather than allocating multi-hundred-MB scratch buffers during
+   * planning. */
+  if (total_length * complex_bytes > MOFFT_ND_MEASURE_MAX_BYTES) {
+    mofft_nd_axis_spec specs[MOFFT_MAX_RANK];
+    int first_radices[MOFFT_MAX_RANK];
+    memset(specs, 0, sizeof(specs));
+    memset(first_radices, 0, sizeof(first_radices));
+    size_t total_candidates = 0;
+    for (size_t a = 0; a < rank; ++a) {
+      if (lengths[a] < 2) continue;
+      int reused = 0;
+      for (size_t prev = 0; prev < a; ++prev) {
+        if (lengths[prev] == lengths[a]) {
+          specs[a] = specs[prev];
+          first_radices[a] = first_radices[prev];
+          reused = 1;
+          break;
+        }
+      }
+      if (reused) continue;
+      void *axis_measured = NULL;
+      mofft_plan_diagnostics axis_diag;
+      memset(&axis_diag, 0, sizeof(axis_diag));
+      status = search_best_plan(&axis_measured, lengths[a], direction,
+                                placement, precision_bits, options, &axis_diag);
+      if (status != MOFFT_SUCCESS) return status;
+      total_candidates += axis_diag.candidates_measured;
+      if (precision_bits == 32) {
+        mofft_plan_f32 *ap = (mofft_plan_f32 *)axis_measured;
+        specs[a].depth = ap->depth;
+        memcpy(specs[a].factors, ap->factors,
+               (size_t)ap->depth * sizeof(ap->factors[0]));
+        specs[a].kernel_bank = ap->kernel_bank;
+        specs[a].blocked_transpose_mask = ap->blocked_transpose_mask;
+        specs[a].direct_input = ap->direct_input;
+        specs[a].stage_layout = ap->stage_layout;
+        first_radices[a] = ap->factors[ap->depth - 1];
+        mofft_plan_destroy_f32(ap);
+      } else {
+        mofft_plan_f64 *ap = (mofft_plan_f64 *)axis_measured;
+        specs[a].depth = ap->depth;
+        memcpy(specs[a].factors, ap->factors,
+               (size_t)ap->depth * sizeof(ap->factors[0]));
+        specs[a].kernel_bank = ap->kernel_bank;
+        specs[a].blocked_transpose_mask = ap->blocked_transpose_mask;
+        specs[a].direct_input = ap->direct_input;
+        specs[a].stage_layout = ap->stage_layout;
+        first_radices[a] = ap->factors[ap->depth - 1];
+        mofft_plan_destroy_f64(ap);
+      }
+    }
+    const int tiled = nd_default_inner_tiled(rank, lengths, first_radices,
+                                             precision_bits);
+    if (precision_bits == 32) {
+      mofft_plan_f32 *p = NULL;
+      status = create_nd_plan_from_specs_f32(
+          &p, rank, lengths, direction, placement, specs, tiled);
+      if (status == MOFFT_SUCCESS) {
+        *out_plan = p;
+        fill_nd_diagnostics_f32(diagnostics, p, 0, 0, 1, total_candidates,
+                                0.0, 0.0);
+      }
+      return status;
+    }
+    mofft_plan_f64 *p = NULL;
+    status = create_nd_plan_from_specs_f64(
+        &p, rank, lengths, direction, placement, specs, tiled);
+    if (status == MOFFT_SUCCESS) {
+      *out_plan = p;
+      fill_nd_diagnostics_f64(diagnostics, p, 0, 0, 1, total_candidates,
+                              0.0, 0.0);
+    }
+    return status;
+  }
+
+  /* Collect up to 4 top modeled radix paths for each active axis. */
+  mofft_factor_path axis_paths[MOFFT_MAX_RANK][4];
+  size_t axis_path_counts[MOFFT_MAX_RANK];
+  memset(axis_paths, 0, sizeof(axis_paths));
+  memset(axis_path_counts, 0, sizeof(axis_path_counts));
+  int any_multi_stage = 0;
+  int has_inner_outer_gt1 = 0;
+  int default_first_radices[MOFFT_MAX_RANK];
+  memset(default_first_radices, 0, sizeof(default_first_radices));
+
+  for (size_t a = 0; a < rank; ++a) {
+    if (lengths[a] < 2) continue;
+    size_t outer = 1, inner = 1;
+    nd_axis_outer_inner(rank, lengths, a, &outer, &inner);
+    if (inner == 1 && outer > 1) has_inner_outer_gt1 = 1;
+
+    int reused = 0;
+    for (size_t prev = 0; prev < a; ++prev) {
+      if (lengths[prev] == lengths[a]) {
+        axis_path_counts[a] = axis_path_counts[prev];
+        memcpy(axis_paths[a], axis_paths[prev], sizeof(axis_paths[a]));
+        default_first_radices[a] = default_first_radices[prev];
+        reused = 1;
+        break;
+      }
+    }
+    if (!reused) {
+      mofft_factor_search search;
+      memset(&search, 0, sizeof(search));
+      search.length = lengths[a];
+      search.precision_bits = precision_bits;
+      search.limit = 8;
+      if (lengths[a] > (SIZE_MAX / sizeof(*search.memo)) - 1)
+        return MOFFT_ALLOCATION_FAILURE;
+      search.memo = (mofft_factor_path_list **)calloc(
+          lengths[a] + 1, sizeof(*search.memo));
+      if (!search.memo) return MOFFT_ALLOCATION_FAILURE;
+      mofft_factor_path_list *list = factor_paths_for(&search, lengths[a]);
+      if (search.allocation_failed) {
+        destroy_factor_search(&search);
+        return MOFFT_ALLOCATION_FAILURE;
+      }
+      if (!list || list->count == 0) {
+        destroy_factor_search(&search);
+        return MOFFT_UNSUPPORTED_SIZE;
+      }
+      mofft_factor_path local_paths[9];
+      size_t local_count = list->count < 8 ? list->count : 8;
+      for (size_t i = 0; i < local_count; ++i) local_paths[i] = list->items[i];
+      if (lengths[a] <= 64 && is_supported_radix((int)lengths[a])) {
+        int has_single = 0;
+        for (size_t i = 0; i < local_count; ++i) {
+          if (local_paths[i].depth == 1 &&
+              local_paths[i].factors[0] == (int)lengths[a]) {
+            has_single = 1;
+            break;
+          }
+        }
+        if (!has_single) {
+          memset(&local_paths[local_count], 0, sizeof(local_paths[local_count]));
+          local_paths[local_count].depth = 1;
+          local_paths[local_count].factors[0] = (int)lengths[a];
+          ++local_count;
+        }
+      }
+      const size_t batch_eff =
+          inner > 1 ? (inner < MOFFT_ND_PANEL_COLS ? inner : MOFFT_ND_PANEL_COLS)
+                    : (outer > 1 ? (outer < MOFFT_ND_PANEL_COLS
+                                        ? outer : MOFFT_ND_PANEL_COLS)
+                                 : 1);
+      for (size_t i = 0; i < local_count; ++i) {
+        local_paths[i].model_cost = batched_factor_path_cost(
+            lengths[a], batch_eff, precision_bits, local_paths[i].factors,
+            local_paths[i].depth);
+      }
+      qsort(local_paths, local_count, sizeof(local_paths[0]),
+            factor_path_qsort_compare);
+      const size_t take = local_count < 4 ? local_count : 4;
+      axis_path_counts[a] = take;
+      for (size_t i = 0; i < take; ++i) axis_paths[a][i] = local_paths[i];
+      default_first_radices[a] =
+          axis_paths[a][0].factors[axis_paths[a][0].depth - 1];
+      destroy_factor_search(&search);
+    }
+    if (axis_paths[a][0].depth >= 2) any_multi_stage = 1;
+  }
+
+  const unsigned int bank_count = mofft_kernel_bank_count();
+  const int default_tiled = nd_default_inner_tiled(
+      rank, lengths, default_first_radices, precision_bits);
+  const size_t pool_cap = MOFFT_MAX_SEARCH_CANDIDATES;
+  mofft_nd_candidate *pool = (mofft_nd_candidate *)calloc(
+      pool_cap, sizeof(*pool));
+  if (!pool) return MOFFT_ALLOCATION_FAILURE;
+  size_t pool_count = 0;
+
+  /* Pass 1: one baseline candidate per compiled kernel bank so every bank is
+   * represented even when candidate_limit is small. */
+  for (unsigned int bank = 0; bank < bank_count && pool_count < pool_cap;
+       ++bank) {
+    mofft_nd_candidate cand;
+    memset(&cand, 0, sizeof(cand));
+    cand.rank = rank;
+    memcpy(cand.dimensions, lengths, rank * sizeof(lengths[0]));
+    cand.inner_axis_tiled = default_tiled;
+    for (size_t a = 0; a < rank; ++a) {
+      if (lengths[a] < 2) continue;
+      const mofft_factor_path *fp = &axis_paths[a][0];
+      cand.axes[a].depth = (int)fp->depth;
+      memcpy(cand.axes[a].factors, fp->factors,
+             fp->depth * sizeof(fp->factors[0]));
+      cand.axes[a].kernel_bank = bank;
+      cand.axes[a].blocked_transpose_mask =
+          fp->depth <= 1 ? 0 : (UINT64_C(1) << (fp->depth - 1)) - UINT64_C(1);
+      cand.axes[a].direct_input =
+#ifdef MOFFT_BROADCAST_REPEATED_TWIDDLES
+          1;
+#else
+          0;
+#endif
+      cand.axes[a].stage_layout = MOFFT_STAGE_LAYOUT_TRANSPOSE;
+    }
+    add_nd_candidate(pool, &pool_count, pool_cap, &cand);
+  }
+
+  /* Pass 1b: synchronized rank-wide alternative factorizations across all
+   * compiled kernel banks before single-axis tweaks. */
+  const size_t base_count = pool_count;
+  for (size_t p = 1; p <= 2 && pool_count < pool_cap; ++p) {
+    for (size_t i = 0; i < base_count && pool_count < pool_cap; ++i) {
+      mofft_nd_candidate alt = pool[i];
+      int changed = 0;
+      for (size_t a = 0; a < rank; ++a) {
+        if (lengths[a] < 2 || axis_path_counts[a] <= p) continue;
+        const mofft_factor_path *fp = &axis_paths[a][p];
+        alt.axes[a].depth = (int)fp->depth;
+        memcpy(alt.axes[a].factors, fp->factors,
+               fp->depth * sizeof(fp->factors[0]));
+        alt.axes[a].blocked_transpose_mask =
+            fp->depth <= 1 ? 0 : (UINT64_C(1) << (fp->depth - 1)) - UINT64_C(1);
+        changed = 1;
+      }
+      if (changed) add_nd_candidate(pool, &pool_count, pool_cap, &alt);
+    }
+  }
+
+  /* Pass 2: toggle inner-axis tiling and direct_input across banks. */
+  for (size_t i = 0; i < base_count && pool_count < pool_cap; ++i) {
+#ifdef MOFFT_BROADCAST_REPEATED_TWIDDLES
+    if (has_inner_outer_gt1) {
+      mofft_nd_candidate alt = pool[i];
+      alt.inner_axis_tiled = !alt.inner_axis_tiled;
+      add_nd_candidate(pool, &pool_count, pool_cap, &alt);
+    }
+    if (any_multi_stage) {
+      mofft_nd_candidate alt = pool[i];
+      for (size_t a = 0; a < rank; ++a) alt.axes[a].direct_input = 0;
+      add_nd_candidate(pool, &pool_count, pool_cap, &alt);
+    }
+#endif
+  }
+
+  /* Pass 3: alternative per-axis radix factorizations across banks. */
+  for (size_t a = 0; a < rank && pool_count < pool_cap; ++a) {
+    if (lengths[a] < 2 || axis_path_counts[a] <= 1) continue;
+    for (size_t p = 1; p < axis_path_counts[a] && pool_count < pool_cap; ++p) {
+      for (size_t i = 0; i < base_count && pool_count < pool_cap; ++i) {
+        mofft_nd_candidate alt = pool[i];
+        const mofft_factor_path *fp = &axis_paths[a][p];
+        alt.axes[a].depth = (int)fp->depth;
+        memcpy(alt.axes[a].factors, fp->factors,
+               fp->depth * sizeof(fp->factors[0]));
+        alt.axes[a].blocked_transpose_mask =
+            fp->depth <= 1 ? 0 : (UINT64_C(1) << (fp->depth - 1)) - UINT64_C(1);
+        add_nd_candidate(pool, &pool_count, pool_cap, &alt);
+      }
+    }
+  }
+
+  const size_t selected_count =
+      pool_count < options->candidate_limit ? pool_count : options->candidate_limit;
+  if (selected_count == 0) {
+    free(pool);
+    return MOFFT_UNSUPPORTED_SIZE;
+  }
+
+  uint32_t shuffle_state = (uint32_t)total_length ^ ((uint32_t)rank << 24) ^
+                           ((uint32_t)precision_bits << 16) ^ UINT32_C(0x9e3779b9);
+  for (size_t i = selected_count; i > 1; --i) {
+    shuffle_state ^= shuffle_state << 13;
+    shuffle_state ^= shuffle_state >> 17;
+    shuffle_state ^= shuffle_state << 5;
+    const size_t j = (size_t)shuffle_state % i;
+    mofft_nd_candidate tmp = pool[i - 1];
+    pool[i - 1] = pool[j];
+    pool[j] = tmp;
+  }
+
+  const size_t bytes = total_length * complex_bytes;
+  void *input = aligned_allocate(64, bytes);
+  void *output = aligned_allocate(64, bytes);
+  void *working = placement == MOFFT_IN_PLACE
+      ? aligned_allocate(64, bytes) : NULL;
+  if (!input || !output || (placement == MOFFT_IN_PLACE && !working)) {
+    free(input); free(output); free(working); free(pool);
+    return MOFFT_ALLOCATION_FAILURE;
+  }
+  uint32_t state = UINT32_C(0x7f4a7c15);
+  for (size_t i = 0; i < total_length; ++i) {
+    state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+    const double real = ((double)(state & UINT32_C(0xffff)) / 32768.0) - 1.0;
+    state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+    const double imag = ((double)(state & UINT32_C(0xffff)) / 32768.0) - 1.0;
+    if (precision_bits == 32) {
+      ((mofft_complex_f32 *)input)[i].real = (float)real;
+      ((mofft_complex_f32 *)input)[i].imag = (float)imag;
+    } else {
+      ((mofft_complex_f64 *)input)[i].real = real;
+      ((mofft_complex_f64 *)input)[i].imag = imag;
+    }
+  }
+
+  const uint32_t sample_count = options->timing_samples;
+  const size_t iterations = total_length < 256 ? 8 : (total_length < 4096 ? 4 : 1);
+  for (size_t i = 0; i < selected_count; ++i) {
+    mofft_nd_candidate *cand = &pool[i];
+    status = create_nd_candidate_plan(cand, direction, placement, precision_bits);
+    if (status != MOFFT_SUCCESS) goto cleanup_nd_search;
+    if (placement == MOFFT_IN_PLACE) memcpy(working, input, bytes);
+    void *exec_in = placement == MOFFT_IN_PLACE ? working : input;
+    void *exec_out = placement == MOFFT_IN_PLACE ? working : output;
+    status = execute_measured_candidate(cand->plan, precision_bits, exec_in,
+                                        exec_out);
+    if (status != MOFFT_SUCCESS) goto cleanup_nd_search;
+    if (!measured_output_is_finite(exec_out, total_length, precision_bits)) {
+      status = MOFFT_INTERNAL_ERROR;
+      goto cleanup_nd_search;
+    }
+    double samples[MOFFT_MAX_TIMING_SAMPLES];
+    for (uint32_t sample = 0; sample < sample_count; ++sample) {
+      double iter_times[8];
+      for (size_t it = 0; it < iterations; ++it) {
+        if (placement == MOFFT_IN_PLACE) memcpy(working, input, bytes);
+        const double start = monotonic_seconds();
+        if (start < 0.0) { status = MOFFT_INTERNAL_ERROR; goto cleanup_nd_search; }
+        status = execute_measured_candidate(cand->plan, precision_bits,
+                                            exec_in, exec_out);
+        const double finish = monotonic_seconds();
+        if (status != MOFFT_SUCCESS) goto cleanup_nd_search;
+        if (finish < start) { status = MOFFT_INTERNAL_ERROR; goto cleanup_nd_search; }
+        iter_times[it] = finish - start;
+      }
+      if (!measured_output_is_finite(exec_out, total_length, precision_bits)) {
+        status = MOFFT_INTERNAL_ERROR;
+        goto cleanup_nd_search;
+      }
+      samples[sample] = scalar_median(iter_times, iterations);
+    }
+    cand->median_seconds = scalar_median(samples, sample_count);
+    if (!isfinite(cand->median_seconds)) {
+      status = MOFFT_INTERNAL_ERROR;
+      goto cleanup_nd_search;
+    }
+    destroy_nd_candidate_plan(cand, precision_bits);
+  }
+
+  qsort(pool, selected_count, sizeof(pool[0]), nd_candidate_time_compare);
+  status = create_nd_candidate_plan(&pool[0], direction, placement,
+                                    precision_bits);
+  if (status != MOFFT_SUCCESS) goto cleanup_nd_search;
+  *out_plan = pool[0].plan;
+  pool[0].plan = NULL;
+  if (precision_bits == 32) {
+    fill_nd_diagnostics_f32(diagnostics, (const mofft_plan_f32 *)*out_plan,
+                            0, 0, 1, selected_count, 0.0,
+                            pool[0].median_seconds);
+  } else {
+    fill_nd_diagnostics_f64(diagnostics, (const mofft_plan_f64 *)*out_plan,
+                            0, 0, 1, selected_count, 0.0,
+                            pool[0].median_seconds);
+  }
+  status = MOFFT_SUCCESS;
+
+cleanup_nd_search:
+  for (size_t i = 0; i < selected_count; ++i)
+    destroy_nd_candidate_plan(&pool[i], precision_bits);
+  free(input); free(output); free(working); free(pool);
+  return status;
+}
+
+#define MOFFT_DEFINE_ND_PUBLIC_API(SUFFIX, PLAN_TYPE, COMPLEX_TYPE, PRECISION) \
+  mofft_status mofft_plan_create_nd_##SUFFIX(                                  \
+      PLAN_TYPE **out, size_t rank, const size_t *lengths,                     \
+      mofft_direction direction, mofft_placement placement) {                  \
+    if (!out || (direction != MOFFT_FORWARD && direction != MOFFT_BACKWARD) || \
+        (placement != MOFFT_IN_PLACE && placement != MOFFT_OUT_OF_PLACE))      \
+      return MOFFT_INVALID_ARGUMENT;                                           \
+    *out = NULL;                                                               \
+    if (rank == 1 && lengths)                                                  \
+      return mofft_plan_create_##SUFFIX(out, lengths[0], direction,            \
+                                        placement);                            \
+    size_t total = 0;                                                          \
+    mofft_status status = validate_nd_dimensions(                              \
+        rank, lengths, sizeof(COMPLEX_TYPE), &total);                          \
+    if (status != MOFFT_SUCCESS) return status;                                \
+    mofft_nd_axis_spec specs[MOFFT_MAX_RANK];                                  \
+    memset(specs, 0, sizeof(specs));                                           \
+    int inner_tiled = 0;                                                       \
+    for (size_t a = 0; a < rank; ++a) {                                        \
+      if (lengths[a] < 2) continue;                                            \
+      size_t outer = 1, inner = 1;                                             \
+      nd_axis_outer_inner(rank, lengths, a, &outer, &inner);                   \
+      if (inner > 1) {                                                         \
+        const size_t batch_eff = inner < MOFFT_ND_PANEL_COLS                   \
+                                     ? inner : MOFFT_ND_PANEL_COLS;            \
+        status = make_nd_axis_factors(lengths[a], batch_eff, PRECISION,        \
+                                      &specs[a], NULL);                        \
+        if (status != MOFFT_SUCCESS) return status;                            \
+      } else {                                                                 \
+        double cost_untiled = DBL_MAX;                                         \
+        mofft_nd_axis_spec untiled_spec;                                       \
+        status = make_nd_axis_factors(lengths[a], 1, PRECISION, &untiled_spec, \
+                                      &cost_untiled);                          \
+        if (status != MOFFT_SUCCESS) return status;                            \
+        specs[a] = untiled_spec;                                               \
+        if (outer > 1 && nd_broadcast_enabled()) {                             \
+          const size_t t_eff = outer < MOFFT_ND_PANEL_COLS                     \
+                                   ? outer : MOFFT_ND_PANEL_COLS;              \
+          double batched_cost = DBL_MAX;                                       \
+          mofft_nd_axis_spec tiled_spec;                                       \
+          if (make_nd_axis_factors(lengths[a], t_eff, PRECISION, &tiled_spec,  \
+                                   &batched_cost) == MOFFT_SUCCESS) {          \
+            const size_t panel_bytes = saturating_multiply_size(               \
+                saturating_multiply_size(lengths[a], t_eff),                   \
+                sizeof(COMPLEX_TYPE));                                         \
+            const double transpose_cost =                                      \
+                2.0 * mofft_generated_memory_cost(                             \
+                          saturating_multiply_size(panel_bytes, 2),            \
+                          panel_bytes, panel_bytes);                           \
+            const double cost_tiled =                                          \
+                (batched_cost + transpose_cost) / (double)t_eff;               \
+            if (cost_tiled < cost_untiled) {                                   \
+              specs[a] = tiled_spec;                                           \
+              inner_tiled = 1;                                                 \
+            }                                                                  \
+          }                                                                    \
+        }                                                                      \
+      }                                                                        \
+    }                                                                          \
+    return create_nd_plan_from_specs_##SUFFIX(                                 \
+        out, rank, lengths, direction, placement, specs, inner_tiled);         \
+  }                                                                            \
+  mofft_status mofft_plan_create_2d_##SUFFIX(                                  \
+      PLAN_TYPE **out, size_t n0, size_t n1, mofft_direction direction,        \
+      mofft_placement placement) {                                             \
+    const size_t dims[2] = {n0, n1};                                           \
+    return mofft_plan_create_nd_##SUFFIX(out, 2, dims, direction, placement);  \
+  }                                                                            \
+  mofft_status mofft_plan_create_3d_##SUFFIX(                                  \
+      PLAN_TYPE **out, size_t n0, size_t n1, size_t n2,                        \
+      mofft_direction direction, mofft_placement placement) {                  \
+    const size_t dims[3] = {n0, n1, n2};                                       \
+    return mofft_plan_create_nd_##SUFFIX(out, 3, dims, direction, placement);  \
+  }                                                                            \
+  mofft_status mofft_plan_create_nd_with_options_##SUFFIX(                     \
+      PLAN_TYPE **out, size_t rank, const size_t *lengths,                     \
+      mofft_direction direction, mofft_placement placement,                    \
+      const mofft_plan_options *given_options,                                 \
+      mofft_plan_diagnostics *diagnostics) {                                   \
+    if (!out) return MOFFT_INVALID_ARGUMENT;                                   \
+    *out = NULL;                                                               \
+    if (diagnostics) memset(diagnostics, 0, sizeof(*diagnostics));             \
+    if (rank == 1 && lengths)                                                  \
+      return mofft_plan_create_with_options_##SUFFIX(                          \
+          out, lengths[0], direction, placement, given_options, diagnostics);  \
+    if ((direction != MOFFT_FORWARD && direction != MOFFT_BACKWARD) ||         \
+        (placement != MOFFT_IN_PLACE && placement != MOFFT_OUT_OF_PLACE))      \
+      return MOFFT_INVALID_ARGUMENT;                                           \
+    mofft_plan_options options;                                                \
+    mofft_status status = validate_options(given_options, &options);           \
+    if (status != MOFFT_SUCCESS) return status;                                \
+    size_t total = 0;                                                          \
+    status = validate_nd_dimensions(rank, lengths, sizeof(COMPLEX_TYPE),       \
+                                    &total);                                   \
+    if (status != MOFFT_SUCCESS) return status;                                \
+    if (!mofft_hardware_supports(PRECISION)) return MOFFT_UNSUPPORTED_HARDWARE;\
+    const double start = monotonic_seconds();                                  \
+    if (start < 0.0) return MOFFT_INTERNAL_ERROR;                              \
+    if (options.mode == MOFFT_PLANNER_MEASURE) {                               \
+      void *measured = NULL;                                                   \
+      status = search_best_nd_plan(&measured, rank, lengths, direction,        \
+                                   placement, PRECISION, &options,             \
+                                   diagnostics);                               \
+      if (status != MOFFT_SUCCESS) return status;                              \
+      *out = (PLAN_TYPE *)measured;                                            \
+      if (diagnostics) {                                                       \
+        diagnostics->planning_seconds = monotonic_seconds() - start;           \
+        diagnostics->kernel_bank_count = mofft_kernel_bank_count();            \
+      }                                                                        \
+      return MOFFT_SUCCESS;                                                    \
+    }                                                                          \
+    int all_wisdom = 1;                                                        \
+    int any_fallback = 0;                                                      \
+    for (size_t a = 0; a < rank; ++a) {                                        \
+      if (lengths[a] < 2) continue;                                            \
+      const int ws = exact_wisdom_lookup(lengths[a], PRECISION, NULL);         \
+      if (ws < 0) return MOFFT_WISDOM_NOT_FOUND;                               \
+      if (ws == 0) {                                                           \
+        all_wisdom = 0;                                                        \
+        any_fallback = 1;                                                      \
+        if (options.flags & MOFFT_PLAN_STRICT_WISDOM)                          \
+          return MOFFT_WISDOM_NOT_FOUND;                                       \
+      }                                                                        \
+    }                                                                          \
+    status = mofft_plan_create_nd_##SUFFIX(out, rank, lengths, direction,      \
+                                           placement);                         \
+    if (status == MOFFT_SUCCESS && diagnostics) {                              \
+      fill_nd_diagnostics_##SUFFIX(diagnostics, *out, all_wisdom,              \
+                                   any_fallback, 0, 0,                         \
+                                   monotonic_seconds() - start, 0.0);          \
+    }                                                                          \
+    return status;                                                             \
+  }                                                                            \
+  mofft_status mofft_plan_create_2d_with_options_##SUFFIX(                     \
+      PLAN_TYPE **out, size_t n0, size_t n1, mofft_direction direction,        \
+      mofft_placement placement, const mofft_plan_options *options,            \
+      mofft_plan_diagnostics *diagnostics) {                                   \
+    const size_t dims[2] = {n0, n1};                                           \
+    return mofft_plan_create_nd_with_options_##SUFFIX(                         \
+        out, 2, dims, direction, placement, options, diagnostics);             \
+  }                                                                            \
+  mofft_status mofft_plan_create_3d_with_options_##SUFFIX(                     \
+      PLAN_TYPE **out, size_t n0, size_t n1, size_t n2,                        \
+      mofft_direction direction, mofft_placement placement,                    \
+      const mofft_plan_options *options,                                       \
+      mofft_plan_diagnostics *diagnostics) {                                   \
+    const size_t dims[3] = {n0, n1, n2};                                       \
+    return mofft_plan_create_nd_with_options_##SUFFIX(                         \
+        out, 3, dims, direction, placement, options, diagnostics);             \
+  }                                                                            \
+  PLAN_TYPE *mofft_plan_dft_##SUFFIX(                                          \
+      size_t rank, const size_t *lengths, const COMPLEX_TYPE *input,           \
+      COMPLEX_TYPE *output, mofft_direction direction, uint32_t flags) {       \
+    if (!input || !output || !lengths) return NULL;                            \
+    if (rank == 1)                                                             \
+      return mofft_plan_dft_1d_##SUFFIX(lengths[0], input, output, direction,  \
+                                        flags);                                \
+    mofft_plan_options options;                                                \
+    if (!options_from_bound_flags(flags, &options)) return NULL;               \
+    PLAN_TYPE *plan = NULL;                                                    \
+    const mofft_placement placement =                                          \
+        input == output ? MOFFT_IN_PLACE : MOFFT_OUT_OF_PLACE;                 \
+    if (mofft_plan_create_nd_with_options_##SUFFIX(                            \
+            &plan, rank, lengths, direction, placement, &options, NULL) !=     \
+        MOFFT_SUCCESS)                                                         \
+      return NULL;                                                             \
+    plan->bound_input = input;                                                 \
+    plan->bound_output = output;                                               \
+    plan->has_bound_arrays = 1;                                                \
+    return plan;                                                               \
+  }                                                                            \
+  PLAN_TYPE *mofft_plan_dft_2d_##SUFFIX(                                       \
+      size_t n0, size_t n1, const COMPLEX_TYPE *input, COMPLEX_TYPE *output,   \
+      mofft_direction direction, uint32_t flags) {                             \
+    const size_t dims[2] = {n0, n1};                                           \
+    return mofft_plan_dft_##SUFFIX(2, dims, input, output, direction, flags);  \
+  }                                                                            \
+  PLAN_TYPE *mofft_plan_dft_3d_##SUFFIX(                                       \
+      size_t n0, size_t n1, size_t n2, const COMPLEX_TYPE *input,              \
+      COMPLEX_TYPE *output, mofft_direction direction, uint32_t flags) {       \
+    const size_t dims[3] = {n0, n1, n2};                                       \
+    return mofft_plan_dft_##SUFFIX(3, dims, input, output, direction, flags);  \
+  }
+
+MOFFT_DEFINE_ND_PUBLIC_API(f32, mofft_plan_f32, mofft_complex_f32, 32)
+MOFFT_DEFINE_ND_PUBLIC_API(f64, mofft_plan_f64, mofft_complex_f64, 64)
+#undef MOFFT_DEFINE_ND_PUBLIC_API
+
 #ifndef MOFFT_BINARY_ID
 #error "Build MoFFT with CMake to provide a content-derived MOFFT_BINARY_ID"
 #endif
 
-#define MOFFT_RECIPE_MAX_BYTES 1024
+#define MOFFT_RECIPE_MAX_BYTES 2048
 
 typedef struct {
   uint32_t cpu_family;
@@ -1806,6 +2938,132 @@ static mofft_status mofft_parse_plan_recipe(const char *recipe,
   return MOFFT_SUCCESS;
 }
 
+typedef struct {
+  uint32_t cpu_family;
+  size_t rank;
+  size_t dimensions[MOFFT_MAX_RANK];
+  int inner_axis_tiled;
+  mofft_direction direction;
+  mofft_placement placement;
+  mofft_nd_axis_spec axes[MOFFT_MAX_RANK];
+} mofft_nd_recipe_fields;
+
+static mofft_status mofft_parse_nd_plan_recipe(const char *recipe,
+                                               size_t recipe_size,
+                                               int precision_bits,
+                                               mofft_nd_recipe_fields *fields) {
+  if (!recipe || !fields || recipe_size < 2 ||
+      recipe_size > MOFFT_RECIPE_MAX_BYTES || recipe[recipe_size - 1] != '\0' ||
+      recipe[recipe_size - 2] != '\n' ||
+      memchr(recipe, '\0', recipe_size - 1) != NULL)
+    return MOFFT_INVALID_ARGUMENT;
+
+  char text[MOFFT_RECIPE_MAX_BYTES];
+  for (size_t i = 0; i < recipe_size - 2; ++i) {
+    const unsigned char ch = (unsigned char)recipe[i];
+    if (ch < 32 || ch > 126) return MOFFT_INVALID_ARGUMENT;
+    text[i] = (char)ch;
+  }
+  text[recipe_size - 2] = '\0';
+  if (recipe_size > 3 && text[recipe_size - 3] == ' ')
+    return MOFFT_INVALID_ARGUMENT;
+
+  enum { k_max_tokens = 16 + MOFFT_MAX_RANK * (6 + MOFFT_MAX_DEPTH) };
+  char *tokens[k_max_tokens];
+  const size_t token_count =
+      mofft_split_recipe_tokens(text, tokens, k_max_tokens);
+  if (token_count == SIZE_MAX || token_count < 9 ||
+      strcmp(tokens[0], "MOFFT_PLAN_ND_V1") != 0 ||
+      !mofft_recipe_id_is_valid(MOFFT_BINARY_ID) ||
+      strlen(tokens[1]) != 64 || strcmp(tokens[1], MOFFT_BINARY_ID) != 0)
+    return MOFFT_INCOMPATIBLE_RECIPE;
+  if (strlen(tokens[2]) != 8) return MOFFT_INVALID_ARGUMENT;
+  uint64_t cpu_family = 0, placement = 0, rank = 0;
+  if (!mofft_parse_uint_token(tokens[2], 16, &cpu_family) ||
+      cpu_family > UINT32_MAX ||
+      !mofft_parse_uint_token(tokens[5], 10, &placement) ||
+      !mofft_parse_uint_token(tokens[6], 10, &rank))
+    return MOFFT_INVALID_ARGUMENT;
+  if ((precision_bits == 32 && strcmp(tokens[3], "f32") != 0) ||
+      (precision_bits == 64 && strcmp(tokens[3], "f64") != 0))
+    return MOFFT_INCOMPATIBLE_RECIPE;
+  if ((strcmp(tokens[4], "-1") != 0 && strcmp(tokens[4], "1") != 0) ||
+      placement > MOFFT_IN_PLACE || rank < 2 || rank > MOFFT_MAX_RANK)
+    return MOFFT_INVALID_ARGUMENT;
+  if (token_count < 7 + (size_t)rank + 1) return MOFFT_INVALID_ARGUMENT;
+
+  memset(fields, 0, sizeof(*fields));
+  fields->cpu_family = (uint32_t)cpu_family;
+  fields->direction =
+      strcmp(tokens[4], "-1") == 0 ? MOFFT_FORWARD : MOFFT_BACKWARD;
+  fields->placement = (mofft_placement)placement;
+  fields->rank = (size_t)rank;
+  size_t cursor = 7;
+  for (size_t a = 0; a < fields->rank; ++a) {
+    uint64_t dim = 0;
+    if (!mofft_parse_uint_token(tokens[cursor++], 10, &dim) ||
+        (uint64_t)(size_t)dim != dim || dim == 0)
+      return MOFFT_INVALID_ARGUMENT;
+    fields->dimensions[a] = (size_t)dim;
+  }
+  uint64_t tiled = 0;
+  if (!mofft_parse_uint_token(tokens[cursor++], 10, &tiled) || tiled > 1)
+    return MOFFT_INVALID_ARGUMENT;
+  fields->inner_axis_tiled = (int)tiled;
+
+  const size_t complex_bytes = precision_bits == 32
+      ? sizeof(mofft_complex_f32) : sizeof(mofft_complex_f64);
+  size_t total = 0;
+  mofft_status dim_status = validate_nd_dimensions(
+      fields->rank, fields->dimensions, complex_bytes, &total);
+  if (dim_status != MOFFT_SUCCESS) return dim_status;
+
+  for (size_t a = 0; a < fields->rank; ++a) {
+    if (fields->dimensions[a] < 2) continue;
+    if (cursor + 5 > token_count) return MOFFT_INVALID_ARGUMENT;
+    uint64_t bank = 0, mask = 0, direct_input = 0, layout = 0, depth = 0;
+    if (strlen(tokens[cursor + 1]) != 16 ||
+        !mofft_parse_uint_token(tokens[cursor], 10, &bank) ||
+        !mofft_parse_uint_token(tokens[cursor + 1], 16, &mask) ||
+        !mofft_parse_uint_token(tokens[cursor + 2], 10, &direct_input) ||
+        !mofft_parse_uint_token(tokens[cursor + 3], 10, &layout) ||
+        !mofft_parse_uint_token(tokens[cursor + 4], 10, &depth))
+      return MOFFT_INVALID_ARGUMENT;
+    cursor += 5;
+    if (bank >= mofft_kernel_bank_count() || direct_input > 1 ||
+        layout > MOFFT_STAGE_LAYOUT_SECTION || depth == 0 ||
+        depth > MOFFT_MAX_DEPTH || cursor + (size_t)depth > token_count)
+      return MOFFT_INVALID_ARGUMENT;
+    if ((size_t)depth - 1 < 64 && (mask >> ((size_t)depth - 1)) != 0)
+      return MOFFT_INVALID_ARGUMENT;
+    mofft_nd_axis_spec *spec = &fields->axes[a];
+    spec->kernel_bank = (unsigned int)bank;
+    spec->blocked_transpose_mask = mask;
+    spec->direct_input = (int)direct_input;
+    spec->stage_layout = (mofft_stage_layout)layout;
+    spec->depth = (int)depth;
+    size_t remaining = fields->dimensions[a];
+    for (size_t i = 0; i < (size_t)depth; ++i) {
+      uint64_t radix = 0;
+      if (!mofft_parse_uint_token(tokens[cursor++], 10, &radix) ||
+          radix > INT32_MAX || radix < 2 ||
+          remaining % (size_t)radix != 0)
+        return MOFFT_INVALID_ARGUMENT;
+      spec->factors[i] = (int)radix;
+      remaining /= (size_t)radix;
+    }
+    if (remaining != 1) return MOFFT_INVALID_ARGUMENT;
+  }
+  if (cursor != token_count) return MOFFT_INVALID_ARGUMENT;
+  uint32_t current_family = 0;
+  if (!mofft_get_cpu_family(&current_family) ||
+      current_family != fields->cpu_family)
+    return MOFFT_INCOMPATIBLE_RECIPE;
+  if (!mofft_hardware_supports(precision_bits))
+    return MOFFT_UNSUPPORTED_HARDWARE;
+  return MOFFT_SUCCESS;
+}
+
 #define MOFFT_DEFINE_RECIPE_API(SUFFIX, PLAN_TYPE, PRECISION, COMPLEX_TYPE)    \
   static mofft_status export_plan_##SUFFIX(                                  \
       const PLAN_TYPE *plan, char *buffer, size_t capacity, size_t *required) { \
@@ -1815,26 +3073,70 @@ static mofft_status mofft_parse_plan_recipe(const char *recipe,
         !mofft_recipe_id_is_valid(MOFFT_BINARY_ID))                           \
       return MOFFT_UNSUPPORTED_HARDWARE;                                      \
     char recipe[MOFFT_RECIPE_MAX_BYTES];                                      \
-    int written = snprintf(                                                   \
-        recipe, sizeof(recipe),                                               \
-        "MOFFT_PLAN_V1 %s %08x f" #PRECISION " %zu %d %d %u %016llx %d %d %d", \
-        MOFFT_BINARY_ID, cpu_family, plan->length, plan->direction,           \
-        plan->placement, plan->kernel_bank,                                   \
-        (unsigned long long)plan->blocked_transpose_mask, plan->direct_input, \
-        plan->stage_layout, plan->depth);                                     \
-    if (written < 0 || (size_t)written >= sizeof(recipe))                     \
-      return MOFFT_INTERNAL_ERROR;                                            \
-    size_t used = (size_t)written;                                            \
-    for (int i = 0; i < plan->depth; ++i) {                                   \
+    size_t used = 0;                                                          \
+    int written = 0;                                                          \
+    if (plan->rank > 1) {                                                     \
+      written = snprintf(                                                     \
+          recipe, sizeof(recipe),                                             \
+          "MOFFT_PLAN_ND_V1 %s %08x f" #PRECISION " %d %d %zu",               \
+          MOFFT_BINARY_ID, cpu_family, plan->direction, plan->placement,      \
+          plan->rank);                                                        \
+      if (written < 0 || (size_t)written >= sizeof(recipe))                   \
+        return MOFFT_INTERNAL_ERROR;                                          \
+      used = (size_t)written;                                                 \
+      for (size_t a = 0; a < plan->rank; ++a) {                               \
+        written = snprintf(recipe + used, sizeof(recipe) - used, " %zu",      \
+                           plan->dimensions[a]);                              \
+        if (written < 0 || (size_t)written >= sizeof(recipe) - used)          \
+          return MOFFT_INTERNAL_ERROR;                                        \
+        used += (size_t)written;                                              \
+      }                                                                       \
       written = snprintf(recipe + used, sizeof(recipe) - used, " %d",         \
-                         plan->factors[i]);                                   \
+                         plan->inner_axis_tiled ? 1 : 0);                     \
       if (written < 0 || (size_t)written >= sizeof(recipe) - used)            \
         return MOFFT_INTERNAL_ERROR;                                          \
       used += (size_t)written;                                                \
+      for (size_t a = 0; a < plan->rank; ++a) {                               \
+        const PLAN_TYPE *sub = plan->axis_plans[a];                           \
+        if (!sub) continue;                                                   \
+        written = snprintf(                                                   \
+            recipe + used, sizeof(recipe) - used, " %u %016llx %d %d %d",     \
+            sub->kernel_bank,                                                 \
+            (unsigned long long)sub->blocked_transpose_mask,                  \
+            sub->direct_input, sub->stage_layout, sub->depth);                \
+        if (written < 0 || (size_t)written >= sizeof(recipe) - used)          \
+          return MOFFT_INTERNAL_ERROR;                                        \
+        used += (size_t)written;                                              \
+        for (int i = 0; i < sub->depth; ++i) {                                \
+          written = snprintf(recipe + used, sizeof(recipe) - used, " %d",     \
+                             sub->factors[i]);                                \
+          if (written < 0 || (size_t)written >= sizeof(recipe) - used)        \
+            return MOFFT_INTERNAL_ERROR;                                      \
+          used += (size_t)written;                                            \
+        }                                                                     \
+      }                                                                       \
+    } else {                                                                  \
+      written = snprintf(                                                     \
+          recipe, sizeof(recipe),                                             \
+          "MOFFT_PLAN_V1 %s %08x f" #PRECISION " %zu %d %d %u %016llx %d %d %d", \
+          MOFFT_BINARY_ID, cpu_family, plan->length, plan->direction,         \
+          plan->placement, plan->kernel_bank,                                 \
+          (unsigned long long)plan->blocked_transpose_mask,                   \
+          plan->direct_input, plan->stage_layout, plan->depth);               \
+      if (written < 0 || (size_t)written >= sizeof(recipe))                   \
+        return MOFFT_INTERNAL_ERROR;                                          \
+      used = (size_t)written;                                                 \
+      for (int i = 0; i < plan->depth; ++i) {                                 \
+        written = snprintf(recipe + used, sizeof(recipe) - used, " %d",       \
+                           plan->factors[i]);                                 \
+        if (written < 0 || (size_t)written >= sizeof(recipe) - used)          \
+          return MOFFT_INTERNAL_ERROR;                                        \
+        used += (size_t)written;                                              \
+      }                                                                       \
     }                                                                         \
     if (used + 2 > sizeof(recipe)) return MOFFT_INTERNAL_ERROR;               \
     recipe[used++] = '\n';                                                    \
-    recipe[used] = '\0';                                                     \
+    recipe[used] = '\0';                                                      \
     *required = used + 1;                                                     \
     if (!buffer) return capacity == 0 ? MOFFT_SUCCESS : MOFFT_INVALID_ARGUMENT; \
     if (capacity < *required) return MOFFT_BUFFER_TOO_SMALL;                  \
@@ -1850,7 +3152,20 @@ static mofft_status mofft_parse_plan_recipe(const char *recipe,
       mofft_plan_diagnostics *diagnostics) {                                  \
     if (!out) return MOFFT_INVALID_ARGUMENT;                                  \
     *out = NULL;                                                              \
-    if (diagnostics) memset(diagnostics, 0, sizeof(*diagnostics));             \
+    if (diagnostics) memset(diagnostics, 0, sizeof(*diagnostics));            \
+    if (recipe && recipe_size >= 17 &&                                        \
+        memcmp(recipe, "MOFFT_PLAN_ND_V1 ", 17) == 0) {                       \
+      mofft_nd_recipe_fields nd_fields;                                       \
+      mofft_status status = mofft_parse_nd_plan_recipe(                       \
+          recipe, recipe_size, PRECISION, &nd_fields);                        \
+      if (status != MOFFT_SUCCESS) return status;                             \
+      status = create_nd_plan_from_specs_##SUFFIX(                            \
+          out, nd_fields.rank, nd_fields.dimensions, nd_fields.direction,     \
+          nd_fields.placement, nd_fields.axes, nd_fields.inner_axis_tiled);   \
+      if (status != MOFFT_SUCCESS) return status;                             \
+      fill_nd_diagnostics_##SUFFIX(diagnostics, *out, 1, 0, 0, 0, 0.0, 0.0);  \
+      return MOFFT_SUCCESS;                                                   \
+    }                                                                         \
     mofft_recipe_fields fields;                                               \
     mofft_status status = mofft_parse_plan_recipe(recipe, recipe_size,        \
                                                    PRECISION, &fields);       \
@@ -1868,20 +3183,22 @@ static mofft_status mofft_parse_plan_recipe(const char *recipe,
     if (status == MOFFT_SUCCESS)                                              \
       status = mofft_plan_set_kernel_bank_##SUFFIX(*out, fields.kernel_bank); \
     if (status != MOFFT_SUCCESS) {                                            \
-      mofft_plan_destroy_##SUFFIX(*out);                                     \
+      mofft_plan_destroy_##SUFFIX(*out);                                      \
       *out = NULL;                                                            \
       return status;                                                          \
     }                                                                         \
     if (diagnostics) {                                                        \
-      diagnostics->used_wisdom = 1;                                          \
+      diagnostics->used_wisdom = 1;                                           \
       diagnostics->length = (*out)->length;                                   \
-      diagnostics->precision_bits = PRECISION;                               \
+      diagnostics->precision_bits = PRECISION;                                \
       diagnostics->direction = (mofft_direction)(*out)->direction;            \
       diagnostics->placement = (*out)->placement;                             \
+      diagnostics->rank = 1;                                                  \
+      diagnostics->dimensions[0] = (*out)->length;                            \
       copy_plan_diagnostics(diagnostics, (*out)->factors, (*out)->depth,      \
-                            (*out)->blocked_transpose_mask,                  \
+                            (*out)->blocked_transpose_mask,                   \
                             (*out)->direct_input, (*out)->stage_layout,       \
-                            (*out)->kernel_bank);                            \
+                            (*out)->kernel_bank);                             \
     }                                                                         \
     return MOFFT_SUCCESS;                                                     \
   }
@@ -1978,10 +3295,10 @@ static void transpose_stage_f64(const mofft_complex_f64 *source,
   mofft_dispatch_other_fp64(__VA_ARGS__)
 #endif
 
-__attribute__((target("sme")))
-void mofft_execute_streaming_body_f32(const mofft_plan_f32 *plan,
-                                      const mofft_complex_f32 *input,
-                                      mofft_complex_f32 *output) __arm_streaming __arm_inout("za") {
+__attribute__((target("sme"), always_inline))
+static inline void execute_1d_streaming_body_f32(
+    const mofft_plan_f32 *plan, const mofft_complex_f32 *input,
+    mofft_complex_f32 *output) __arm_streaming __arm_inout("za") {
   const int deepest = plan->depth - 1;
   const int first_radix = plan->factors[deepest];
   const size_t first_batch = plan->length / (size_t)first_radix;
@@ -2093,10 +3410,10 @@ void mofft_execute_streaming_body_f32(const mofft_plan_f32 *plan,
   }
 }
 
-__attribute__((target("sme")))
-void mofft_execute_streaming_body_f64(const mofft_plan_f64 *plan,
-                                      const mofft_complex_f64 *input,
-                                      mofft_complex_f64 *output) __arm_streaming __arm_inout("za") {
+__attribute__((target("sme"), always_inline))
+static inline void execute_1d_streaming_body_f64(
+    const mofft_plan_f64 *plan, const mofft_complex_f64 *input,
+    mofft_complex_f64 *output) __arm_streaming __arm_inout("za") {
   const int deepest = plan->depth - 1;
   const int first_radix = plan->factors[deepest];
   const size_t first_batch = plan->length / (size_t)first_radix;
@@ -2208,6 +3525,409 @@ void mofft_execute_streaming_body_f64(const mofft_plan_f64 *plan,
   }
 }
 
+__attribute__((target("sme"), always_inline))
+static inline void copy_complex_streaming_f32(
+    const mofft_complex_f32 *source, mofft_complex_f32 *destination,
+    size_t count) __arm_streaming __arm_inout("za") {
+  const float *src_f = (const float *)source;
+  float *dst_f = (float *)destination;
+  const size_t total_f = count * 2;
+  const size_t vl = svcntw();
+  for (size_t i = 0; i < total_f; i += vl) {
+    const svbool_t pg = svwhilelt_b32((uint64_t)i, (uint64_t)total_f);
+    svst1_f32(pg, dst_f + i, svld1_f32(pg, src_f + i));
+  }
+}
+
+__attribute__((target("sme"), always_inline))
+static inline void copy_complex_streaming_f64(
+    const mofft_complex_f64 *source, mofft_complex_f64 *destination,
+    size_t count) __arm_streaming __arm_inout("za") {
+  const double *src_d = (const double *)source;
+  double *dst_d = (double *)destination;
+  const size_t total_d = count * 2;
+  const size_t vl = svcntd();
+  for (size_t i = 0; i < total_d; i += vl) {
+    const svbool_t pg = svwhilelt_b64((uint64_t)i, (uint64_t)total_d);
+    svst1_f64(pg, dst_d + i, svld1_f64(pg, src_d + i));
+  }
+}
+
+__attribute__((target("sme"), always_inline))
+static inline void pack_panel_streaming_f32(
+    const mofft_complex_f32 *source, size_t source_stride,
+    mofft_complex_f32 *panel, size_t rows, size_t cols)
+    __arm_streaming __arm_inout("za") {
+  if (source_stride == cols) {
+    copy_complex_streaming_f32(source, panel, rows * cols);
+    return;
+  }
+  for (size_t r = 0; r < rows; ++r)
+    copy_complex_streaming_f32(source + r * source_stride, panel + r * cols,
+                               cols);
+}
+
+__attribute__((target("sme"), always_inline))
+static inline void pack_panel_streaming_f64(
+    const mofft_complex_f64 *source, size_t source_stride,
+    mofft_complex_f64 *panel, size_t rows, size_t cols)
+    __arm_streaming __arm_inout("za") {
+  if (source_stride == cols) {
+    copy_complex_streaming_f64(source, panel, rows * cols);
+    return;
+  }
+  for (size_t r = 0; r < rows; ++r)
+    copy_complex_streaming_f64(source + r * source_stride, panel + r * cols,
+                               cols);
+}
+
+__attribute__((target("sme"), always_inline))
+static inline void unpack_panel_streaming_f32(
+    const mofft_complex_f32 *panel, mofft_complex_f32 *destination,
+    size_t destination_stride, size_t rows, size_t cols)
+    __arm_streaming __arm_inout("za") {
+  if (destination_stride == cols) {
+    copy_complex_streaming_f32(panel, destination, rows * cols);
+    return;
+  }
+  for (size_t r = 0; r < rows; ++r)
+    copy_complex_streaming_f32(panel + r * cols,
+                               destination + r * destination_stride, cols);
+}
+
+__attribute__((target("sme"), always_inline))
+static inline void unpack_panel_streaming_f64(
+    const mofft_complex_f64 *panel, mofft_complex_f64 *destination,
+    size_t destination_stride, size_t rows, size_t cols)
+    __arm_streaming __arm_inout("za") {
+  if (destination_stride == cols) {
+    copy_complex_streaming_f64(panel, destination, rows * cols);
+    return;
+  }
+  for (size_t r = 0; r < rows; ++r)
+    copy_complex_streaming_f64(panel + r * cols,
+                               destination + r * destination_stride, cols);
+}
+
+__attribute__((target("sme"), always_inline))
+static inline void transpose_2d_streaming_f32(
+    const mofft_complex_f32 *source, size_t src_stride,
+    mofft_complex_f32 *destination, size_t dst_stride, size_t rows,
+    size_t cols) __arm_streaming __arm_inout("za") {
+  const size_t vl = svcntw();
+  const svfloat32_t zero = svdup_n_f32(0.0f);
+  const float *src_f = (const float *)source;
+  float *dst_f = (float *)destination;
+  for (size_t r0 = 0; r0 < rows; r0 += vl) {
+    const size_t rcnt = rows - r0 < vl ? rows - r0 : vl;
+    const svbool_t pg_r = svwhilelt_b32((uint64_t)0, (uint64_t)rcnt);
+    for (size_t c0 = 0; c0 < cols; c0 += vl) {
+      const size_t ccnt = cols - c0 < vl ? cols - c0 : vl;
+      const svbool_t pg_c = svwhilelt_b32((uint64_t)0, (uint64_t)ccnt);
+      for (size_t r = 0; r < rcnt; ++r) {
+        svfloat32x2_t p =
+            svld2_f32(pg_c, src_f + 2 * ((r0 + r) * src_stride + c0));
+        svwrite_hor_za32_f32_m(0, (uint32_t)r, pg_c, svget2_f32(p, 0));
+        svwrite_hor_za32_f32_m(1, (uint32_t)r, pg_c, svget2_f32(p, 1));
+      }
+      for (size_t c = 0; c < ccnt; ++c) {
+        svfloat32_t re = svread_ver_za32_f32_m(zero, pg_r, 0, (uint32_t)c);
+        svfloat32_t im = svread_ver_za32_f32_m(zero, pg_r, 1, (uint32_t)c);
+        svst2_f32(pg_r, dst_f + 2 * ((c0 + c) * dst_stride + r0),
+                  svcreate2_f32(re, im));
+      }
+    }
+  }
+}
+
+__attribute__((target("sme"), always_inline))
+static inline void transpose_2d_streaming_f64(
+    const mofft_complex_f64 *source, size_t src_stride,
+    mofft_complex_f64 *destination, size_t dst_stride, size_t rows,
+    size_t cols) __arm_streaming __arm_inout("za") {
+  const size_t vl = svcntd();
+  const svfloat64_t zero = svdup_n_f64(0.0);
+  const double *src_d = (const double *)source;
+  double *dst_d = (double *)destination;
+  for (size_t r0 = 0; r0 < rows; r0 += vl) {
+    const size_t rcnt = rows - r0 < vl ? rows - r0 : vl;
+    const svbool_t pg_r = svwhilelt_b64((uint64_t)0, (uint64_t)rcnt);
+    for (size_t c0 = 0; c0 < cols; c0 += vl) {
+      const size_t ccnt = cols - c0 < vl ? cols - c0 : vl;
+      const svbool_t pg_c = svwhilelt_b64((uint64_t)0, (uint64_t)ccnt);
+      for (size_t r = 0; r < rcnt; ++r) {
+        svfloat64x2_t p =
+            svld2_f64(pg_c, src_d + 2 * ((r0 + r) * src_stride + c0));
+        svwrite_hor_za64_f64_m(0, (uint32_t)r, pg_c, svget2_f64(p, 0));
+        svwrite_hor_za64_f64_m(1, (uint32_t)r, pg_c, svget2_f64(p, 1));
+      }
+      for (size_t c = 0; c < ccnt; ++c) {
+        svfloat64_t re = svread_ver_za64_f64_m(zero, pg_r, 0, (uint32_t)c);
+        svfloat64_t im = svread_ver_za64_f64_m(zero, pg_r, 1, (uint32_t)c);
+        svst2_f64(pg_r, dst_d + 2 * ((c0 + c) * dst_stride + r0),
+                  svcreate2_f64(re, im));
+      }
+    }
+  }
+}
+
+#define MOFFT_DEFINE_ND_STREAMING(SUFFIX, PLAN_TYPE, COMPLEX_TYPE,             \
+                                  DISPATCH_FIRST, DISPATCH_OTHER,              \
+                                  TRANSPOSE_STAGE, EXEC_1D, DIRECT_MIN)        \
+  __attribute__((target("sme"), always_inline))                                \
+  static inline const COMPLEX_TYPE *execute_batched_contiguous_##SUFFIX(       \
+      const PLAN_TYPE *sub, const COMPLEX_TYPE *in_ptr, size_t in_row_stride,  \
+      size_t batch_b, COMPLEX_TYPE *buf0, COMPLEX_TYPE *buf1,                  \
+      COMPLEX_TYPE *direct_out) __arm_streaming __arm_inout("za") {            \
+    const int deepest = sub->depth - 1;                                        \
+    const int first_radix = sub->factors[deepest];                             \
+    if (deepest == 0) {                                                        \
+      COMPLEX_TYPE *target = direct_out ? direct_out : buf1;                   \
+      DISPATCH_FIRST(sub, first_radix, sub->direction, in_ptr, in_row_stride,  \
+                     target, batch_b);                                         \
+      return target;                                                           \
+    }                                                                          \
+    const size_t first_batch = (sub->length / (size_t)first_radix) * batch_b;  \
+    DISPATCH_FIRST(sub, first_radix, sub->direction, in_ptr, first_batch,      \
+                   buf1, first_batch);                                         \
+    COMPLEX_TYPE *current = buf1;                                              \
+    COMPLEX_TYPE *spare = buf0;                                                \
+    for (int level = deepest - 1; level >= 0; --level) {                       \
+      const size_t n = sub->level_lengths[level];                              \
+      const int radix = sub->factors[level];                                   \
+      const size_t m = n / (size_t)radix;                                      \
+      const size_t eff_parent_batch = (sub->length / n) * batch_b;             \
+      const size_t stage_batch = m * eff_parent_batch;                         \
+      const int use_direct =                                                   \
+          sub->direct_input && eff_parent_batch >= (DIRECT_MIN);               \
+      const COMPLEX_TYPE *stage_input;                                         \
+      size_t input_stride;                                                     \
+      size_t input_repeat;                                                     \
+      if (use_direct) {                                                        \
+        stage_input = current;                                                 \
+        input_stride = eff_parent_batch;                                       \
+        input_repeat = eff_parent_batch;                                       \
+      } else {                                                                 \
+        if ((sub->blocked_transpose_mask >> level) & UINT64_C(1)) {            \
+          TRANSPOSE_STAGE(current, spare, m, radix, eff_parent_batch);         \
+        } else {                                                               \
+          const size_t child_batch = eff_parent_batch * (size_t)radix;         \
+          for (int j = 0; j < radix; ++j)                                      \
+            for (size_t k = 0; k < m; ++k)                                     \
+              for (size_t b = 0; b < eff_parent_batch; ++b)                    \
+                spare[(size_t)j * stage_batch + k * eff_parent_batch + b] =    \
+                    current[k * child_batch + (size_t)j * eff_parent_batch +   \
+                            b];                                                \
+        }                                                                      \
+        stage_input = spare;                                                   \
+        input_stride = stage_batch;                                            \
+        input_repeat = 0;                                                      \
+      }                                                                        \
+      COMPLEX_TYPE *work_target = use_direct ? spare : current;                \
+      COMPLEX_TYPE *stage_output =                                             \
+          (level == 0 && direct_out != NULL) ? direct_out : work_target;       \
+      const COMPLEX_TYPE *tw = sub->twiddles + sub->offsets[level];            \
+      const size_t twiddle_repeat =                                            \
+          eff_parent_batch > 1 ? eff_parent_batch : 1;                         \
+      const size_t twiddle_stride =                                            \
+          eff_parent_batch > 1 ? m : stage_batch;                              \
+      DISPATCH_OTHER(sub, radix, sub->direction, stage_input, input_stride,    \
+                     input_repeat, tw, twiddle_stride, twiddle_repeat,         \
+                     stage_output, stage_batch);                               \
+      if (level == 0) return stage_output;                                     \
+      if (use_direct) {                                                        \
+        COMPLEX_TYPE *tmp = current;                                           \
+        current = spare;                                                       \
+        spare = tmp;                                                           \
+      }                                                                        \
+    }                                                                          \
+    return current;                                                            \
+  }                                                                            \
+  __attribute__((target("sme"), always_inline))                                \
+  static inline void execute_nd_streaming_body_##SUFFIX(                       \
+      const PLAN_TYPE *plan, const COMPLEX_TYPE *input, COMPLEX_TYPE *output)  \
+      __arm_streaming __arm_inout("za") {                                      \
+    int first_active = 1;                                                      \
+    for (size_t a = 0; a < plan->rank; ++a) {                                  \
+      const PLAN_TYPE *sub = plan->axis_plans[a];                              \
+      if (!sub) continue;                                                      \
+      const size_t n = sub->length;                                            \
+      size_t outer_count = 1, inner_count = 1;                                 \
+      for (size_t i = 0; i < a; ++i) outer_count *= plan->dimensions[i];       \
+      for (size_t i = a + 1; i < plan->rank; ++i)                              \
+        inner_count *= plan->dimensions[i];                                    \
+      const COMPLEX_TYPE *axis_src = first_active ? input : output;            \
+      COMPLEX_TYPE *axis_dst = output;                                         \
+      first_active = 0;                                                        \
+      COMPLEX_TYPE *buf0 = plan->scratch;                                      \
+      if (inner_count == 1) {                                                  \
+        if (plan->inner_axis_tiled && outer_count > 1) {                       \
+          const size_t t_max = outer_count < MOFFT_ND_PANEL_COLS               \
+                                   ? outer_count : MOFFT_ND_PANEL_COLS;        \
+          COMPLEX_TYPE *buf1 = buf0 + n * t_max;                               \
+          for (size_t o0 = 0; o0 < outer_count; o0 += MOFFT_ND_PANEL_COLS) {   \
+            const size_t t_chunk = outer_count - o0 < MOFFT_ND_PANEL_COLS      \
+                                       ? outer_count - o0                      \
+                                       : MOFFT_ND_PANEL_COLS;                  \
+            transpose_2d_streaming_##SUFFIX(axis_src + o0 * n, n, buf0,        \
+                                            t_chunk, t_chunk, n);              \
+            const COMPLEX_TYPE *res = execute_batched_contiguous_##SUFFIX(     \
+                sub, buf0, t_chunk, t_chunk, buf0, buf1, NULL);                \
+            transpose_2d_streaming_##SUFFIX(res, t_chunk, axis_dst + o0 * n,   \
+                                            n, n, t_chunk);                    \
+          }                                                                    \
+        } else {                                                               \
+          for (size_t o = 0; o < outer_count; ++o) {                           \
+            const COMPLEX_TYPE *row_src = axis_src + o * n;                    \
+            COMPLEX_TYPE *row_dst = axis_dst + o * n;                          \
+            if (sub->depth == 1 && row_src == row_dst) {                       \
+              copy_complex_streaming_##SUFFIX(row_src, buf0, n);               \
+              EXEC_1D(sub, buf0, row_dst);                                     \
+            } else {                                                           \
+              EXEC_1D(sub, row_src, row_dst);                                  \
+            }                                                                  \
+          }                                                                    \
+        }                                                                      \
+        continue;                                                              \
+      }                                                                        \
+      for (size_t o = 0; o < outer_count; ++o) {                               \
+        const COMPLEX_TYPE *slab_src = axis_src + o * n * inner_count;         \
+        COMPLEX_TYPE *slab_dst = axis_dst + o * n * inner_count;               \
+        if (sub->depth == 1) {                                                 \
+          if (slab_src != slab_dst) {                                          \
+            DISPATCH_FIRST(sub, sub->factors[0], sub->direction, slab_src,     \
+                           inner_count, slab_dst, inner_count);                \
+          } else {                                                             \
+            for (size_t b0 = 0; b0 < inner_count; b0 += MOFFT_ND_PANEL_COLS) { \
+              const size_t b_chunk = inner_count - b0 < MOFFT_ND_PANEL_COLS    \
+                                         ? inner_count - b0                    \
+                                         : MOFFT_ND_PANEL_COLS;                \
+              DISPATCH_FIRST(sub, sub->factors[0], sub->direction,             \
+                             slab_src + b0, inner_count, buf0, b_chunk);       \
+              unpack_panel_streaming_##SUFFIX(buf0, slab_dst + b0,             \
+                                              inner_count, n, b_chunk);        \
+            }                                                                  \
+          }                                                                    \
+        } else {                                                               \
+          if (n * inner_count <= MOFFT_ND_DIRECT_LIMIT) {                      \
+            COMPLEX_TYPE *buf1 = buf0 + n * inner_count;                       \
+            (void)execute_batched_contiguous_##SUFFIX(                         \
+                sub, slab_src, inner_count, inner_count, buf0, buf1,           \
+                slab_dst);                                                     \
+          } else {                                                             \
+            COMPLEX_TYPE *buf1 = buf0 + n * MOFFT_ND_PANEL_COLS;               \
+            for (size_t b0 = 0; b0 < inner_count; b0 += MOFFT_ND_PANEL_COLS) { \
+              const size_t b_chunk = inner_count - b0 < MOFFT_ND_PANEL_COLS    \
+                                         ? inner_count - b0                    \
+                                         : MOFFT_ND_PANEL_COLS;                \
+              pack_panel_streaming_##SUFFIX(slab_src + b0, inner_count, buf0,  \
+                                            n, b_chunk);                       \
+              const COMPLEX_TYPE *res = execute_batched_contiguous_##SUFFIX(   \
+                  sub, buf0, b_chunk, b_chunk, buf0, buf1, NULL);              \
+              unpack_panel_streaming_##SUFFIX(res, slab_dst + b0, inner_count, \
+                                              n, b_chunk);                     \
+            }                                                                  \
+          }                                                                    \
+        }                                                                      \
+      }                                                                        \
+    }                                                                          \
+  }
+
+#ifdef MOFFT_BROADCAST_REPEATED_TWIDDLES
+MOFFT_DEFINE_ND_STREAMING(f32, mofft_plan_f32, mofft_complex_f32,
+                          MOFFT_DISPATCH_FIRST_FP32, MOFFT_DISPATCH_OTHER_FP32,
+                          transpose_stage_f32, execute_1d_streaming_body_f32, 8)
+MOFFT_DEFINE_ND_STREAMING(f64, mofft_plan_f64, mofft_complex_f64,
+                          MOFFT_DISPATCH_FIRST_FP64, MOFFT_DISPATCH_OTHER_FP64,
+                          transpose_stage_f64, execute_1d_streaming_body_f64, 4)
+#else
+#define MOFFT_DEFINE_ND_STREAMING_FALLBACK(SUFFIX, PLAN_TYPE, COMPLEX_TYPE,    \
+                                           EXEC_1D)                            \
+  __attribute__((target("sme"), always_inline))                                \
+  static inline void execute_nd_streaming_body_##SUFFIX(                       \
+      const PLAN_TYPE *plan, const COMPLEX_TYPE *input, COMPLEX_TYPE *output)  \
+      __arm_streaming __arm_inout("za") {                                      \
+    int first_active = 1;                                                      \
+    for (size_t a = 0; a < plan->rank; ++a) {                                  \
+      const PLAN_TYPE *sub = plan->axis_plans[a];                              \
+      if (!sub) continue;                                                      \
+      const size_t n = sub->length;                                            \
+      size_t outer_count = 1, inner_count = 1;                                 \
+      for (size_t i = 0; i < a; ++i) outer_count *= plan->dimensions[i];       \
+      for (size_t i = a + 1; i < plan->rank; ++i)                              \
+        inner_count *= plan->dimensions[i];                                    \
+      const COMPLEX_TYPE *axis_src = first_active ? input : output;            \
+      COMPLEX_TYPE *axis_dst = output;                                         \
+      first_active = 0;                                                        \
+      if (inner_count == 1) {                                                  \
+        for (size_t o = 0; o < outer_count; ++o) {                             \
+          const COMPLEX_TYPE *row_src = axis_src + o * n;                      \
+          COMPLEX_TYPE *row_dst = axis_dst + o * n;                            \
+          if (sub->depth == 1 && row_src == row_dst) {                         \
+            copy_complex_streaming_##SUFFIX(row_src, plan->scratch, n);        \
+            EXEC_1D(sub, plan->scratch, row_dst);                              \
+          } else {                                                             \
+            EXEC_1D(sub, row_src, row_dst);                                    \
+          }                                                                    \
+        }                                                                      \
+        continue;                                                              \
+      }                                                                        \
+      COMPLEX_TYPE *panel = plan->scratch + 2 * n;                             \
+      for (size_t o = 0; o < outer_count; ++o) {                               \
+        const COMPLEX_TYPE *slab_src = axis_src + o * n * inner_count;         \
+        COMPLEX_TYPE *slab_dst = axis_dst + o * n * inner_count;               \
+        for (size_t b0 = 0; b0 < inner_count; b0 += MOFFT_ND_PANEL_COLS) {     \
+          const size_t b_chunk = inner_count - b0 < MOFFT_ND_PANEL_COLS        \
+                                     ? inner_count - b0 : MOFFT_ND_PANEL_COLS; \
+          transpose_2d_streaming_##SUFFIX(slab_src + b0, inner_count, panel,   \
+                                          n, n, b_chunk);                      \
+          for (size_t c = 0; c < b_chunk; ++c) {                               \
+            COMPLEX_TYPE *row = panel + c * n;                                 \
+            if (sub->depth == 1) {                                             \
+              copy_complex_streaming_##SUFFIX(row, plan->scratch, n);          \
+              EXEC_1D(sub, plan->scratch, row);                                \
+            } else {                                                           \
+              EXEC_1D(sub, row, row);                                          \
+            }                                                                  \
+          }                                                                    \
+          transpose_2d_streaming_##SUFFIX(panel, n, slab_dst + b0,             \
+                                          inner_count, b_chunk, n);            \
+        }                                                                      \
+      }                                                                        \
+    }                                                                          \
+  }
+MOFFT_DEFINE_ND_STREAMING_FALLBACK(f32, mofft_plan_f32, mofft_complex_f32,
+                                   execute_1d_streaming_body_f32)
+MOFFT_DEFINE_ND_STREAMING_FALLBACK(f64, mofft_plan_f64, mofft_complex_f64,
+                                   execute_1d_streaming_body_f64)
+#undef MOFFT_DEFINE_ND_STREAMING_FALLBACK
+#endif
+#undef MOFFT_DEFINE_ND_STREAMING
+
+__attribute__((target("sme")))
+void mofft_execute_streaming_body_f32(const mofft_plan_f32 *plan,
+                                      const mofft_complex_f32 *input,
+                                      mofft_complex_f32 *output)
+    __arm_streaming __arm_inout("za") {
+  if (plan->rank > 1) {
+    execute_nd_streaming_body_f32(plan, input, output);
+    return;
+  }
+  execute_1d_streaming_body_f32(plan, input, output);
+}
+
+__attribute__((target("sme")))
+void mofft_execute_streaming_body_f64(const mofft_plan_f64 *plan,
+                                      const mofft_complex_f64 *input,
+                                      mofft_complex_f64 *output)
+    __arm_streaming __arm_inout("za") {
+  if (plan->rank > 1) {
+    execute_nd_streaming_body_f64(plan, input, output);
+    return;
+  }
+  execute_1d_streaming_body_f64(plan, input, output);
+}
+
 extern void mofft_streaming_entry_f32(const mofft_plan_f32 *,
                                       const mofft_complex_f32 *,
                                       mofft_complex_f32 *);
@@ -2222,7 +3942,11 @@ mofft_status mofft_execute_f32(const mofft_plan_f32 *plan,
   if ((plan->placement == MOFFT_IN_PLACE) != (input == output))
     return MOFFT_INVALID_ARGUMENT;
   if (!mofft_hardware_supports(32)) return MOFFT_UNSUPPORTED_HARDWARE;
-  if (plan->depth == 1 && input == output) {
+  if (plan->rank > 1 && plan->length == 1) {
+    if (input != output) output[0] = input[0];
+    return MOFFT_SUCCESS;
+  }
+  if (plan->rank <= 1 && plan->depth == 1 && input == output) {
     if (!plan->scratch) return MOFFT_INTERNAL_ERROR;
     memcpy(plan->scratch, input, plan->length * sizeof(*plan->scratch));
     mofft_streaming_entry_f32(plan, plan->scratch, output);
@@ -2239,7 +3963,11 @@ mofft_status mofft_execute_f64(const mofft_plan_f64 *plan,
   if ((plan->placement == MOFFT_IN_PLACE) != (input == output))
     return MOFFT_INVALID_ARGUMENT;
   if (!mofft_hardware_supports(64)) return MOFFT_UNSUPPORTED_HARDWARE;
-  if (plan->depth == 1 && input == output) {
+  if (plan->rank > 1 && plan->length == 1) {
+    if (input != output) output[0] = input[0];
+    return MOFFT_SUCCESS;
+  }
+  if (plan->rank <= 1 && plan->depth == 1 && input == output) {
     if (!plan->scratch) return MOFFT_INTERNAL_ERROR;
     memcpy(plan->scratch, input, plan->length * sizeof(*plan->scratch));
     mofft_streaming_entry_f64(plan, plan->scratch, output);
@@ -2251,12 +3979,22 @@ mofft_status mofft_execute_f64(const mofft_plan_f64 *plan,
 
 void mofft_plan_destroy_f32(mofft_plan_f32 *plan) {
   if (!plan) return;
-  free(plan->scratch); free(plan->twiddles); free(plan);
+  for (size_t a = 0; a < plan->rank && a < MOFFT_MAX_RANK; ++a) {
+    if (plan->axis_plans[a]) mofft_plan_destroy_f32(plan->axis_plans[a]);
+  }
+  if (!plan->borrows_scratch) free(plan->scratch);
+  free(plan->twiddles);
+  free(plan);
 }
 
 void mofft_plan_destroy_f64(mofft_plan_f64 *plan) {
   if (!plan) return;
-  free(plan->scratch); free(plan->twiddles); free(plan);
+  for (size_t a = 0; a < plan->rank && a < MOFFT_MAX_RANK; ++a) {
+    if (plan->axis_plans[a]) mofft_plan_destroy_f64(plan->axis_plans[a]);
+  }
+  if (!plan->borrows_scratch) free(plan->scratch);
+  free(plan->twiddles);
+  free(plan);
 }
 
 double mofft_estimated_radix_cost(int radix, int precision_bits,

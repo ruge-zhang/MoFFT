@@ -86,8 +86,9 @@ decompositions and layouts, but cannot compare different kernel banks.
 ## FFTW-inspired C interface
 
 The argument order and plan/execute/destroy lifecycle follow FFTW's familiar
-shape. MoFFT does **not** claim compatibility with `fftw3.h`, FFTW's ABI, flags,
-complex typedefs, or its real/multidimensional APIs. Existing MoFFT explicit-buffer
+shape for 1D, 2D, 3D, and general rank-`d` (row-major) complex-to-complex
+transforms. MoFFT does **not** claim compatibility with `fftw3.h`, FFTW's ABI,
+flags, complex typedefs, or real-to-complex APIs. Existing MoFFT explicit-buffer
 APIs remain supported.
 
 ```c
@@ -107,10 +108,14 @@ int main(void) {
 }
 ```
 
-The FP64 equivalents use `mofft_complex_f64`, `mofft_plan_dft_1d_f64`,
-`mofft_execute_plan_f64`, and `mofft_plan_destroy_f64`. Passing the same pointer
-for input and output selects in-place operation. Forward uses sign -1 and
-backward sign +1; neither direction normalizes, so inverse(forward(x)) = N*x.
+The 2D, 3D, and general N-D equivalents use `mofft_plan_dft_2d_f32/f64`,
+`mofft_plan_dft_3d_f32/f64`, and `mofft_plan_dft_f32/f64` (returning the same
+`mofft_plan_f32/f64 *` handle), alongside status-returning
+`mofft_plan_create_2d_*`, `mofft_plan_create_3d_*`, and `mofft_plan_create_nd_*`
+constructors with optional `mofft_plan_options` and `mofft_plan_diagnostics`.
+Passing the same pointer for input and output selects in-place operation.
+Forward uses sign -1 and backward sign +1; neither direction normalizes, so
+`inverse(forward(x)) = N_total*x`.
 
 For error details and selection diagnostics, use the status-returning API:
 

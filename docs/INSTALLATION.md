@@ -93,9 +93,14 @@ clang -mmacosx-version-min=26.4 example.c -Iinstall/include \
 ```
 
 Application files using only the public header do not need SME compiler flags.
-Use `f32` types/functions for FP32. The same input/output pointer selects
+Use `f32` types/functions for FP32. For multidimensional transforms in row-major
+C array order (last dimension contiguous), use `mofft_plan_dft_2d_f32/f64`,
+`mofft_plan_dft_3d_f32/f64`, `mofft_plan_dft_f32/f64`, or the status-returning
+`mofft_plan_create_2d_*`, `mofft_plan_create_3d_*`, and `mofft_plan_create_nd_*`
+constructors with the same `mofft_execute_plan_*`, `mofft_execute_*`, and
+`mofft_plan_destroy_*` lifecycle. The same input/output pointer selects
 in-place operation. Use `MOFFT_BACKWARD` for the inverse direction. Neither
-direction normalizes: a forward/backward roundtrip returns `N*x`.
+direction normalizes: a forward/backward roundtrip returns `N_total*x`.
 
 ## Planning policies and saved plans
 

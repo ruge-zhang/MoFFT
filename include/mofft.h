@@ -59,6 +59,7 @@ typedef struct {
 } mofft_plan_options;
 
 #define MOFFT_MAX_PLAN_DEPTH 64
+#define MOFFT_MAX_RANK 8
 typedef struct {
   int measured;
   int used_wisdom;
@@ -73,11 +74,15 @@ typedef struct {
   mofft_stage_layout stage_layout;
   double planning_seconds;
   double selected_median_seconds;
-  /* Shape fields make an imported recipe directly usable to allocate buffers. */
+  /* Shape fields make an imported recipe directly usable to allocate buffers.
+   * For multidimensional plans, length is the total element count
+   * (product of dimensions[0..rank-1]). */
   size_t length;
   int precision_bits;
   mofft_direction direction;
   mofft_placement placement;
+  size_t rank;
+  size_t dimensions[MOFFT_MAX_RANK];
 } mofft_plan_diagnostics;
 
 /* FFTW-inspired flags for the bound-array convenience constructors below.
@@ -110,9 +115,31 @@ mofft_status mofft_plan_create_f32(mofft_plan_f32 **plan, size_t length,
 mofft_status mofft_plan_create_f64(mofft_plan_f64 **plan, size_t length,
                                    mofft_direction direction,
                                    mofft_placement placement);
+mofft_status mofft_plan_create_2d_f32(mofft_plan_f32 **plan, size_t n0,
+                                      size_t n1, mofft_direction direction,
+                                      mofft_placement placement);
+mofft_status mofft_plan_create_2d_f64(mofft_plan_f64 **plan, size_t n0,
+                                      size_t n1, mofft_direction direction,
+                                      mofft_placement placement);
+mofft_status mofft_plan_create_3d_f32(mofft_plan_f32 **plan, size_t n0,
+                                      size_t n1, size_t n2,
+                                      mofft_direction direction,
+                                      mofft_placement placement);
+mofft_status mofft_plan_create_3d_f64(mofft_plan_f64 **plan, size_t n0,
+                                      size_t n1, size_t n2,
+                                      mofft_direction direction,
+                                      mofft_placement placement);
+mofft_status mofft_plan_create_nd_f32(mofft_plan_f32 **plan, size_t rank,
+                                      const size_t *lengths,
+                                      mofft_direction direction,
+                                      mofft_placement placement);
+mofft_status mofft_plan_create_nd_f64(mofft_plan_f64 **plan, size_t rank,
+                                      const size_t *lengths,
+                                      mofft_direction direction,
+                                      mofft_placement placement);
 
 /* Initialize to the fast PRETUNED/default policy. A NULL options pointer to
- * mofft_plan_create_with_options_* has the same meaning. */
+ * mofft_plan_create_*with_options_* has the same meaning. */
 void mofft_plan_options_init(mofft_plan_options *options);
 mofft_status mofft_plan_create_with_options_f32(
     mofft_plan_f32 **plan, size_t length, mofft_direction direction,
@@ -122,15 +149,60 @@ mofft_status mofft_plan_create_with_options_f64(
     mofft_plan_f64 **plan, size_t length, mofft_direction direction,
     mofft_placement placement, const mofft_plan_options *options,
     mofft_plan_diagnostics *diagnostics);
+mofft_status mofft_plan_create_2d_with_options_f32(
+    mofft_plan_f32 **plan, size_t n0, size_t n1, mofft_direction direction,
+    mofft_placement placement, const mofft_plan_options *options,
+    mofft_plan_diagnostics *diagnostics);
+mofft_status mofft_plan_create_2d_with_options_f64(
+    mofft_plan_f64 **plan, size_t n0, size_t n1, mofft_direction direction,
+    mofft_placement placement, const mofft_plan_options *options,
+    mofft_plan_diagnostics *diagnostics);
+mofft_status mofft_plan_create_3d_with_options_f32(
+    mofft_plan_f32 **plan, size_t n0, size_t n1, size_t n2,
+    mofft_direction direction, mofft_placement placement,
+    const mofft_plan_options *options, mofft_plan_diagnostics *diagnostics);
+mofft_status mofft_plan_create_3d_with_options_f64(
+    mofft_plan_f64 **plan, size_t n0, size_t n1, size_t n2,
+    mofft_direction direction, mofft_placement placement,
+    const mofft_plan_options *options, mofft_plan_diagnostics *diagnostics);
+mofft_status mofft_plan_create_nd_with_options_f32(
+    mofft_plan_f32 **plan, size_t rank, const size_t *lengths,
+    mofft_direction direction, mofft_placement placement,
+    const mofft_plan_options *options, mofft_plan_diagnostics *diagnostics);
+mofft_status mofft_plan_create_nd_with_options_f64(
+    mofft_plan_f64 **plan, size_t rank, const size_t *lengths,
+    mofft_direction direction, mofft_placement placement,
+    const mofft_plan_options *options, mofft_plan_diagnostics *diagnostics);
 
-/* Bound-array FFTW-inspired lifecycle. The constructor returns NULL on
- * failure; flags accept 0 (PRETUNED/default), MOFFT_FLAG_MEASURE, or
- * MOFFT_FLAG_WISDOM_ONLY. The plan retains the supplied buffer addresses. */
+/* Bound-array FFTW-inspired lifecycle (1D, 2D, 3D, and general rank-d in
+ * row-major C array order where the last dimension varies fastest). Each
+ * constructor returns NULL on failure; flags accept 0 (PRETUNED/default),
+ * MOFFT_FLAG_MEASURE, or MOFFT_FLAG_WISDOM_ONLY. Passing input == output
+ * selects in-place execution. Execute with mofft_execute_plan_* (bound arrays)
+ * or mofft_execute_* (new arrays) and release with mofft_plan_destroy_*. */
 mofft_plan_f32 *mofft_plan_dft_1d_f32(
     size_t length, const mofft_complex_f32 *input,
     mofft_complex_f32 *output, mofft_direction direction, uint32_t flags);
 mofft_plan_f64 *mofft_plan_dft_1d_f64(
     size_t length, const mofft_complex_f64 *input,
+    mofft_complex_f64 *output, mofft_direction direction, uint32_t flags);
+mofft_plan_f32 *mofft_plan_dft_2d_f32(
+    size_t n0, size_t n1, const mofft_complex_f32 *input,
+    mofft_complex_f32 *output, mofft_direction direction, uint32_t flags);
+mofft_plan_f64 *mofft_plan_dft_2d_f64(
+    size_t n0, size_t n1, const mofft_complex_f64 *input,
+    mofft_complex_f64 *output, mofft_direction direction, uint32_t flags);
+mofft_plan_f32 *mofft_plan_dft_3d_f32(
+    size_t n0, size_t n1, size_t n2, const mofft_complex_f32 *input,
+    mofft_complex_f32 *output, mofft_direction direction, uint32_t flags);
+mofft_plan_f64 *mofft_plan_dft_3d_f64(
+    size_t n0, size_t n1, size_t n2, const mofft_complex_f64 *input,
+    mofft_complex_f64 *output, mofft_direction direction, uint32_t flags);
+mofft_plan_f32 *mofft_plan_dft_f32(
+    size_t rank, const size_t *lengths, const mofft_complex_f32 *input,
+    mofft_complex_f32 *output, mofft_direction direction, uint32_t flags);
+mofft_plan_f64 *mofft_plan_dft_f64(
+    size_t rank, const size_t *lengths, const mofft_complex_f64 *input,
     mofft_complex_f64 *output, mofft_direction direction, uint32_t flags);
 mofft_status mofft_execute_plan_f32(const mofft_plan_f32 *plan);
 mofft_status mofft_execute_plan_f64(const mofft_plan_f64 *plan);

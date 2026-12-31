@@ -360,6 +360,11 @@ if(MOFFT_BUILD_TESTS)
   target_compile_options(mofft_correctness PRIVATE -O2)
   add_test(NAME mofft_correctness COMMAND mofft_correctness)
 
+  add_executable(mofft_nd_correctness tests/test_fft_nd.c)
+  target_link_libraries(mofft_nd_correctness PRIVATE mofft)
+  target_compile_options(mofft_nd_correctness PRIVATE -O2)
+  add_test(NAME mofft_nd_correctness COMMAND mofft_nd_correctness)
+
   add_executable(mofft_planning_correctness tests/test_planning.c)
   target_link_libraries(mofft_planning_correctness PRIVATE mofft)
   target_compile_options(mofft_planning_correctness PRIVATE -O2)
@@ -449,6 +454,9 @@ if(MOFFT_BUILD_TOOLS)
   target_compile_features(mofft_benchmark PRIVATE cxx_std_17)
   target_compile_definitions(mofft_benchmark PRIVATE
     "MOFFT_COMPILER_INFO=\"${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}\"")
+  add_executable(mofft_benchmark_nd tools/benchmark_nd.cpp)
+  target_link_libraries(mofft_benchmark_nd PRIVATE mofft)
+  target_compile_features(mofft_benchmark_nd PRIVATE cxx_std_17)
   if(MOFFT_WITH_FFTW)
     find_path(FFTW_INCLUDE_DIR fftw3.h REQUIRED)
     find_library(FFTW_DOUBLE_LIBRARY fftw3 REQUIRED)
@@ -457,6 +465,10 @@ if(MOFFT_BUILD_TOOLS)
     target_link_libraries(mofft_benchmark PRIVATE
       "${FFTW_DOUBLE_LIBRARY}" "${FFTW_FLOAT_LIBRARY}")
     target_compile_definitions(mofft_benchmark PRIVATE MOFFT_HAVE_FFTW=1)
+    target_include_directories(mofft_benchmark_nd PRIVATE "${FFTW_INCLUDE_DIR}")
+    target_link_libraries(mofft_benchmark_nd PRIVATE
+      "${FFTW_DOUBLE_LIBRARY}" "${FFTW_FLOAT_LIBRARY}")
+    target_compile_definitions(mofft_benchmark_nd PRIVATE MOFFT_HAVE_FFTW=1)
   endif()
   # This check is intentionally separate from the timing path.  It executes
   # the complete public overall-size suite and is enabled by ctest only for a
